@@ -6,7 +6,7 @@ function midrollTest(channel, adVisible,
     getPlayer = () => document.querySelector('.video-player,[data-a-target="video-player"]'),
     secondary = () => false, previewSound = () => '', unavailable = () => '',
     presentation = player=>({mode:'native',video:player?.querySelector('.video-ref video')}),
-    enabled = () => true) {
+    enabled = () => true, context = () => ({})) {
   let data, start, interval, activeChannel, lastPoll, baseline, lastSequence;
   let cleanSince, firstLive, currentAd, lastState, lastClock, lastFrames;
   let cueActive, captureVideo, lastSampleAt, lastVideo, lastPresented, lastFeed;
@@ -20,9 +20,47 @@ function midrollTest(channel, adVisible,
       visible('[data-a-target="whispers-button"],[data-a-target="user-menu-toggle"] img,[data-a-target="get-bits-button"],[data-a-target="notifications-button"]') ?
       'signed-in controls visible' : 'unknown';
   };
+  const feeds=new Map();
+  const profiles=['embed','site','frontpage','autoplay','channel_home_live','picture-by-picture'];
+  const reasons=['title','path','corroborated','marker','prefetch','weak'];
+  const outcomes=['started','clean','noGrant','emptyMaster','protected','height','codec','invalidMedia',
+    'adEvidence','weak','unclassified','container','unsupported','untrusted','timeout','cancelled',
+    'network','http','invalidResponse','rateLimit','limited','historical','cooldown','exhausted',
+    'codecCooldown','segment','deadline','shared','aborted','invalidPrimary','segmentError','internal','primaryHttp'];
+  function evidence(d, side) {
+    const probe=d.state==='probe';
+    if (probe ? !outcomes.includes(d.outcome) :
+        !['measurement','search','live','covered','swapped','incompatible'].includes(d.state)) return;
+    const list=probe ? data.probes : data.secondary;
+    if (list.length>=4096) {
+      list.splice(0,512);
+      data[probe ? 'discardedProbes' : 'discardedSecondary']+=512;
+    }
+    if (typeof d.feed==='string' && d.feed.length<=64 && !feeds.has(d.feed) && feeds.size<128)
+      feeds.set(d.feed,feeds.size+1);
+    const item={at:now(),epoch,feed:feeds.get(d.feed)||0,secondary:side,
+      source:profiles.includes(d.source) ? d.source : '',height:bounded(d.height),
+      input:bounded(d.input ?? d.inputHeight),live:bounded(d.live),ads:bounded(d.ads),
+      reason:reasons.includes(d.reason) ? d.reason : ''};
+    if (probe) {
+      data.outcomes[d.outcome]=(data.outcomes[d.outcome]||0)+1;
+      Object.assign(item,{id:bounded(d.id,1e9),outcome:d.outcome,cached:d.cached===true,
+        stage:['grant','master','variant','media','validation'].includes(d.stage) ? d.stage : '',
+        grantMs:bounded(d.grantMs,1e7),masterMs:bounded(d.masterMs,1e7),mediaMs:bounded(d.mediaMs,1e7),
+        variants:bounded(d.variants),matching:bounded(d.matching),graphqlErrors:bounded(d.graphqlErrors),
+        ms:bounded(d.ms,1e7),http:bounded(d.http,599),timeout:bounded(d.timeout),
+        waitMs:bounded(d.waitMs,Number.MAX_SAFE_INTEGER)});
+    } else Object.assign(item,{state:d.state,seq:bounded(d.sequence,Number.MAX_SAFE_INTEGER),
+      codec:['avc1','avc3','hvc1','hev1','av01','vp09'].includes(d.codec) ? d.codec : 'other',
+      historical:d.historical===true,stitched:d.stitched===true,delivered:d.delivered===true});
+    list.push(item);
+  }
   function note(type, detail={}) {
-    if (data.timeline.length<600) data.timeline.push({at:now(),type,epoch,...detail});
-    else data.truncated=true;
+    if (data.timeline.length>=4096) {
+      data.timeline.splice(0,512);
+      data.truncated=true;
+    }
+    data.timeline.push({at:now(),type,epoch,...detail});
   }
   function videoSnapshot(v, player) {
     const quality=v.getVideoPlaybackQuality();
@@ -35,7 +73,7 @@ function midrollTest(channel, adVisible,
     const gap=header?.height && source.height ? Math.round(header.top-source.top) : null;
     const surface=presentation(player);
     return {
-      mode:surface.mode,requested:bounded(surface.input),selected:bounded(surface.height),
+      ...context(),mode:surface.mode,requested:bounded(surface.input),selected:bounded(surface.height),
       decoded:bounded(surface.decoded ?? surface.video?.videoHeight),
       recordingFrames:alt ? bounded(alt.getVideoPlaybackQuality().totalVideoFrames,1e9) : null,
       recordingPaused:alt ? alt.paused : null,
@@ -96,7 +134,8 @@ function midrollTest(channel, adVisible,
   function snapshot() {
     const player=getPlayer();
     const v=player?.querySelector('.video-ref video') || player?.querySelector('video');
-    return v ? {at:now(),...videoSnapshot(v,player)} : null;
+    return v ? {at:now(),...videoSnapshot(v,player),cover:player.hasAttribute('data-fttv-covered'),
+      label:adVisible(player)} : null;
   }
   function stop(reason) {
     if (!interval) return;
@@ -179,7 +218,8 @@ function midrollTest(channel, adVisible,
       const state=[cover,recording,video.recordingPaused,label,paused,ready,v.videoHeight,document.hidden,video.picture,video.previewSound,
         video.previewChatGap,video.fit,video.videoWidth,video.videoHeight,
         video.muted,video.volume,video.recordingMuted,video.recordingVolume,video.mode,
-        video.requested,video.selected,video.decoded].join(',');
+        video.requested,video.selected,video.decoded,video.previewReason,video.previewLoss?.reason,
+        video.maskReason,video.cleanDelivered,video.vod,video.coverEnabled].join(',');
       if (captureVideo || state!==lastState || elapsed-(data.lastSample??0)>= (currentAd ? 3 : 30)) {
         note('video',{...video,cover,recording,label});
         captureVideo=false;
@@ -195,7 +235,10 @@ function midrollTest(channel, adVisible,
   }
   window.addEventListener('fttv-status',({detail:d})=>{
     if (!interval || !enabled() || activeChannel!==channel() || d?.channel!==activeChannel) return;
-    if (secondary(d)) {
+    const side=!!secondary(d);
+    if (side || d.state==='probe') evidence(d,side);
+    if (d.state==='probe') return;
+    if (side) {
       if (d.state==='measurement') data.secondaryPolls++;
       return;
     }
@@ -223,7 +266,7 @@ function midrollTest(channel, adVisible,
       data.matched+=bounded(d.matched);
       data.responses+=bounded(d.responses);
       const client=d.maf===true;
-      const reason=['title','path','corroborated','marker','prefetch','weak'].includes(d.reason) ? d.reason : '';
+      const reason=reasons.includes(d.reason) ? d.reason : '';
       if (reason) data.reasons[reason]++;
       if (d.historical===true) data.historicalPolls++;
       if (d.adHint===true) data.adHintPolls++;
@@ -261,7 +304,7 @@ function midrollTest(channel, adVisible,
         data.lastMode=mode;
       }
     } else if (['live','search','swapped','covered','incompatible'].includes(d.state)) {
-      const source=['embed','site','frontpage','autoplay','channel_home_live','picture-by-picture'].includes(d.source) ? d.source : '';
+      const source=profiles.includes(d.source) ? d.source : '';
       if (d.state==='incompatible') {
         data.incompatible++;
         note('incompatible',{source,reason:d.sameCodec===true ? 'height' : 'codec'});
@@ -285,13 +328,15 @@ function midrollTest(channel, adVisible,
     const reason=unavailable();
     if (msg==='test-start' && !interval && !reason) {
       activeChannel=channel();
+      feeds.clear();
       epoch=1;
       previous=null;
       start=performance.now();
       baseline=lastPoll=lastSequence=firstLive=cleanSince=currentAd=lastState=lastClock=lastFrames=null;
       lastSampleAt=lastVideo=lastPresented=lastFeed=null;
       cueActive=captureVideo=false;
-      data={version:chrome.runtime.getManifest().version,sessionUI:signedIn(),elapsed:0,polls:0,
+      data={probes:[],secondary:[],outcomes:{},discardedProbes:0,discardedSecondary:0,
+        version:chrome.runtime.getManifest().version,sessionUI:signedIn(),elapsed:0,polls:0,
         playbackSeconds:{native:0,backup:0,lowerBackup:0,vod:0,preview:0,still:0,masked:0,
           paused:0,buffering:0,frozen:0,unknown:0},
         reasons:{title:0,path:0,corroborated:0,marker:0,prefetch:0,weak:0},
@@ -312,7 +357,7 @@ function midrollTest(channel, adVisible,
       return reply({...data,elapsed,playbackSeconds:totalsAt(elapsed),finalVideo:snapshot()});
     }
     reply({running:!!interval,available:!!data,reason,seconds:data?.elapsed,polls:data?.polls,
-      playbackSeconds:data?.playbackSeconds,
+      attempts:data?.outcomes.started||0,swaps:data?.swapTransitions||0,playbackSeconds:data?.playbackSeconds,
       session:data?.sessionUI,latest:data?.breaks.at(-1),cues:data?.clientCuePolls,matched:data?.matched,
       responses:data?.responses,end:data?.end});
   });

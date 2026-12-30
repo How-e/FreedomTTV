@@ -169,6 +169,7 @@ async function testStatus(epoch=pollGeneration) {
   if (s.available) {
     const result=s.latest ? s.latest.kind + (s.latest.recoveredAt ? ' · recovered' : '') : s.cues ? 'Client cue only' : 'Waiting for a break';
     testState.textContent=[Math.floor(s.seconds)+'s', s.polls+' polls',s.session,s.end||result,
+      (s.attempts||0)+' backup checks', (s.swaps||0)+' main swaps',
       (s.matched||0)+' ad requests', (s.responses||0)+' successful responses'].join(' · ');
   }
 }

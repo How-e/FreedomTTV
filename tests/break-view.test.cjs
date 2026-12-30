@@ -298,6 +298,7 @@ test('1440p midroll and parallel 360p preview with VOD off, including the late s
     await sampled('previewSamples');
     await page.evaluate(()=>{side.pause();});
     await picture('still');
+    assert.equal((await send('test-save')).finalVideo.previewLoss.reason,'paused');
     assert.deepEqual(await pixel(page),[0,0,1]);
     assert.deepEqual(await pixel(page,1100,150),[0,1,1]);
     assert.equal((await page.locator('#chat').boundingBox()).y,240);
@@ -351,6 +352,12 @@ test('1440p midroll and parallel 360p preview with VOD off, including the late s
     assert.equal(await popup.locator('#status').textContent(),'Live · Original Twitch stream');
     const report = await send('test-save');
     assert.equal(report.secondaryPolls,4);
+    assert.equal(report.finalVideo.vod,false);
+    assert.equal(report.secondary.filter(e=>e.state==='measurement').length,4);
+    assert.ok(report.secondary.some(e=>e.state==='swapped' && e.height===360));
+    assert.ok(report.probes.some(e=>e.secondary && e.outcome==='clean'));
+    assert.ok(report.probes.some(e=>!e.secondary && e.outcome==='codec'));
+    assert.ok(report.timeline.some(e=>e.previewReason==='selected'));
     assert.equal(report.polls,4);
     assert.equal(report.sequenceRollbacks,0);
     assert.equal(report.finalVideo.fit,true);

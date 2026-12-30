@@ -13,11 +13,12 @@ const live = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:22\n#EXTINF:2.0,live\nhttps://video
 const ad = '#EXTM3U\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",ID="stitched-ad-12"\n#EXTINF:2.0,Amazon|17\nhttps://video.hls.ttvnw.net/17.ts\n';
 const clean = live.replace('22.ts', 'direct.ts');
 
-async function setup({ alt = clean, variant = stream(backup), primary = ad, original = stream(media), fail = false, waitForGrant } = {}) {
+async function setup({ alt = clean, variant = stream(backup), primary = ad, original = stream(media), fail = false, waitForGrant, segmentStatus } = {}) {
   const states = [], calls = [], events = [];
-  let configure, observe, clock = 100000;
+  let configure, observe, favorite, clock = 100000;
   class Bus {
     addEventListener(_, fn) {
+      favorite = favorite => fn({data:{favorite}});
       configure = enabled => fn({ data: { enabled } });
       observe = observe => fn({data:{observe}});
     }
@@ -35,6 +36,7 @@ async function setup({ alt = clean, variant = stream(backup), primary = ad, orig
     async fetch(input, init) {
       const url = String(input.url || input);
       calls.push({ url, init });
+      if (segmentStatus && url.endsWith('/direct.ts')) return new Response('',{status:segmentStatus});
       if (url === master) return new Response(original);
       if (url.startsWith('https://gql.')) {
         const override = await waitForGrant?.(init.signal, JSON.parse(init.body).variables.playerType);
@@ -52,7 +54,7 @@ async function setup({ alt = clean, variant = stream(backup), primary = ad, orig
   vm.runInNewContext(injected, worker);
   configure(true);
   await worker.fetch(master);
-  return { worker, configure, observe, states, calls, events, set: s => { primary = s; }, advance: ms => { clock += ms; },
+  return { worker, configure, observe, favorite, states, calls, events, set: s => { primary = s; }, advance: ms => { clock += ms; },
     poll: async () => (await worker.fetch(media)).text() };
 }
 
@@ -293,7 +295,7 @@ test('search the full rotation before VOD, then back off and retry only in pairs
     .map(c => JSON.parse(c.init.body).variables.playerType);
   await h.poll();
   assert.equal(new Set(profiles()).size, 6);
-  h.advance(19999);
+  h.advance(5999);
   await h.poll();
   assert.equal(profiles().length, 6);
   h.advance(1);
@@ -624,4 +626,83 @@ test('do not pass unsupported URI-bearing tags through a direct backup', async (
     assert.equal(await h.poll(),ad);
     assert.equal(h.states.at(-1),'covered');
   }
+});
+
+test('a three-minute break rotates pairs, records each rejection and recovers on the original feed',async()=>{
+  const h=await setup({alt:ad});
+  h.observe(true);
+  for(let i=0;i<90;i++){
+    assert.equal(await h.poll(),ad);
+    h.advance(2000);
+  }
+  h.set(live);
+  assert.equal(await h.poll(),live);
+  assert.equal(h.states.at(-1),'live');
+  const probes=h.events.filter(e=>e.state==='probe');
+  const started=probes.filter(e=>e.outcome==='started');
+  assert.equal(started.length,44);
+  assert.equal(new Set(started.slice(6,12).map(e=>e.source)).size,6);
+  for(const e of started){
+    assert.ok(probes.some(p=>p.id===e.id && p.outcome==='adEvidence' && p.ads===1 && p.stage==='validation'));
+  }
+  assert.ok(probes.some(p=>p.outcome==='cooldown' && p.waitMs===8000));
+  assert.doesNotMatch(JSON.stringify(probes),/private|https:|ttvnw|Amazon/);
+});
+
+test('honor Retry-After and distinguish network, grant, rate limit and timeout failures',async()=>{
+  const h=await setup({waitForGrant:(signal,profile)=>{
+    if(profile==='frontpage') throw Error('private');
+    if(profile==='embed') return Response.json({data:{}});
+    if(profile==='channel_home_live') return new Response('',{status:429,headers:{'Retry-After':'75'}});
+  }});
+  h.observe(true);
+  await h.poll();
+  h.advance(30000);
+  await h.poll();
+  for(const outcome of ['network','noGrant','rateLimit','limited']) assert.ok(h.events.some(e=>e.outcome===outcome),JSON.stringify(h.events.filter(e=>e.outcome)));
+  assert.ok(h.events.some(e=>e.outcome==='limited' && e.waitMs===45000));
+  assert.equal(h.calls.filter(e=>e.url.includes('gql.')).length,3);
+  h.advance(45000);
+  assert.equal(await h.poll(),clean);
+  const slow=await setup({waitForGrant:signal=>new Promise((_,reject)=>
+    signal.addEventListener('abort',()=>reject(Error('private'))))});
+  slow.observe(true);
+  await slow.poll();
+  assert.ok(slow.events.some(e=>e.outcome==='timeout' && e.stage==='grant'));
+  assert.ok(slow.events.some(e=>e.outcome==='deadline'));
+  assert.ok(slow.events.some(e=>e.outcome==='cancelled'));
+});
+
+test('prefer a saved profile, verify segment delivery, reject unsupported and mixed backup media',async()=>{
+  const h=await setup();
+  h.favorite('site');
+  h.observe(true);
+  assert.equal(await h.poll(),clean);
+  assert.equal(h.events.at(-1).source,'site');
+  assert.equal(h.events.at(-1).delivered,false);
+  await h.worker.fetch('https://video.hls.ttvnw.net/direct.ts');
+  await h.poll();
+  assert.equal(h.events.at(-1).delivered,true);
+  assert.ok(h.events.some(e=>e.outcome==='segment' && e.http===200));
+  for(const [alt,outcome] of [[clean+'#EXT-X-PART:DURATION=1,URI="part"\n','unsupported'],
+    [clean.replace(',live',',unknown')+clean.slice(clean.indexOf('#EXTINF')),'unclassified'],
+    [clean+'#EXT-X-KEY:METHOD=AES-128\n','protected']]){
+    const other=await setup({alt});
+    other.observe(true);
+    assert.equal(await other.poll(),ad);
+    assert.ok(other.events.some(e=>e.outcome===outcome));
+  }
+  const deferred=await setup({alt:clean+'#EXT-X-DISCONTINUITY\n#EXT-X-TWITCH-PREFETCH:https://a.ttvnw.net/ads/ad.ts\n'});
+  assert.equal(await deferred.poll(),clean+'#EXT-X-DISCONTINUITY\n');
+});
+
+test('a denied backup segment retires its session before the next poll',async()=>{
+  const h=await setup({segmentStatus:403});
+  h.observe(true);
+  assert.equal(await h.poll(),clean);
+  await h.worker.fetch('https://video.hls.ttvnw.net/direct.ts');
+  assert.ok(h.events.some(e=>e.outcome==='segment' && e.source==='embed' && e.http===403));
+  await h.poll();
+  assert.equal(h.events.at(-1).source,'frontpage');
+  assert.equal(h.events.at(-1).delivered,false);
 });

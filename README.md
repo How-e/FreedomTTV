@@ -44,6 +44,15 @@ Playback goes directly to Twitch and its delivery networks. Settings and counter
 
 **uBlock Origin Lite** worked alongside FreedomTTV in our tests. You can leave it enabled.
 
+## Testing a midroll
+
+Open **Settings and diagnostics** on the channel and click **Start midroll test** before the break. To isolate live replacement, turn off **Live VOD fallback** first. Leave the tab visible until the original stream has played for another 30 seconds. Click **Stop test**, then **Save report** before reloading or closing the tab.
+
+- Compare \`playbackSeconds\` with \`swapTransitions\`. A selected playlist can take time to reach the screen.
+- In \`probes\`, match each start and result by feed number and attempt ID. The report includes the profile, request stage, timing in milliseconds, HTTP status when available, rejection reason and retry delays. A network failure alone cannot identify what blocked a request.
+- \`secondary\` records the other players' playlists and decisions. Video samples include the fallback settings, preview state, last preview loss, and the reason the player was covered or released.
+- Reports stay in the tab until saved. They omit channel names, playback URLs, grants and raw error text. Long tests retain the most recent events and flag discarded entries. The extension separately remembers one successful full-quality profile name locally for the next search across channels.
+
 ## Updates
 
 When a new version is available, click the **update link** in the popup to review the [release](https://github.com/How-e/FreedomTTV/releases). To install it, extract the extension ZIP into the same folder, click **Reload** on the extensions page and refresh Twitch.

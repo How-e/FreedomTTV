@@ -198,6 +198,9 @@ test('midroll observation is opt-in, stays on one tab and exports sanitized work
     await poll(segment);
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('fttv-status',{
       detail:{channel:'example',state:'swapped',source:'private',height:'private'}})));
+    await page.evaluate(()=>window.dispatchEvent(new CustomEvent('fttv-status',{
+      detail:{channel:'example',state:'probe',outcome:'http',source:'private',feed:'private',
+        stage:'private',reason:'private',ms:'private',http:403,token:'private',url:'https://private'}})));
     await popup.locator('#toggleTest').click();
     const download=popup.waitForEvent('download');
     await popup.locator('#saveTest').click();
@@ -205,6 +208,12 @@ test('midroll observation is opt-in, stays on one tab and exports sanitized work
     assert.doesNotMatch(raw,/private|https:|\.ttvnw|example|Amazon/);
     const report=JSON.parse(raw);
     assert.equal(report.sessionUI,'signed-in controls visible');
+    const denied=report.probes.find(e=>e.http===403);
+    assert.deepEqual([denied.source,denied.stage,denied.reason,denied.ms],['','','',0]);
+    assert.equal(report.outcomes.started,6);
+    assert.equal(report.outcomes.network,6);
+    assert.equal(report.probes.find(e=>e.outcome==='network').stage,'grant');
+    assert.equal(report.finalVideo.vod,true);
     assert.equal(report.clientCuePolls,1);
     assert.equal(report.clientCueWindows,1);
     assert.equal(report.filteredCuePolls,1);

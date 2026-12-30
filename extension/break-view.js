@@ -283,7 +283,8 @@ class BreakView {
   // Only promote a playing preview with a matching clean session. A recording
   // can hide the duplicate before its first frame or secondary playlist poll.
   candidate(heights, adSelector, recording) {
-    if (!recording && !heights.size) return;
+    this.previewReason='noCandidate';
+    if (!recording && !heights.size) { this.previewReason='noCleanFeed'; return; }
     const box = this.player.getBoundingClientRect();
     let best = 0, chosen;
     const consider = (video, rank) => {
@@ -296,8 +297,12 @@ class BreakView {
       if (v === this.native || v.closest(adSelector) ||
           v.closest('.chat-scrollable-area__message-container, .extension-view, .side-nav') ||
           /^https:\/\/(?:[\w.-]+\.)?media-amazon\.com\//i.test(v.currentSrc || v.src)) continue;
-      if (!recording && (!heights.has(v.videoHeight) || v.paused || v.ended ||
-          v.seeking || v.readyState < 2 || v.error || v.mediaKeys)) continue;
+      if (!recording) {
+        const reason=!heights.has(v.videoHeight) ? 'heightMismatch' : v.error ? 'error' :
+          v.mediaKeys ? 'protected' : v.ended ? 'ended' : v.paused ? 'paused' :
+          v.seeking ? 'seeking' : v.readyState<2 ? 'buffering' : '';
+        if (reason) { if (!best || v===this.preview) this.previewReason=reason; continue; }
+      }
       const dedicated = v.closest(pictureSlot);
       if (recording) {
         if (dedicated) { consider(v,3); continue; }
@@ -307,12 +312,21 @@ class BreakView {
       if (covered && covered !== this.player) continue;
       const rect = v.getBoundingClientRect();
       if (rect.width < 80 || rect.height < 45 || rect.width > Math.min(520,box.width*0.65) ||
-          rect.height > box.height*0.65 || rect.bottom < 0 || rect.top > box.top + box.height*0.45) continue;
+          rect.height > box.height*0.65 || rect.bottom < 0 || rect.top > box.top + box.height*0.45) {
+        // A chat reflow can temporarily collapse our own hidden slot.
+        // Keep the same verified decoder only while frames are arriving.
+        if (!recording && v===this.preview && this.slot?.contains(v) && this.lastFrame &&
+            performance.now()-this.lastFrame<1000 && (dedicated || v.closest(chatColumn))) consider(v,dedicated ? 3 : 2);
+        else if (!best) this.previewReason='layout';
+        continue;
+      }
       const beside = Math.abs(rect.left - box.right) < 48 && rect.top >= box.top - 48;
       if (dedicated) consider(v,3);
       else if (v.closest(chatColumn)) consider(v,2);
       else if (beside) consider(v,1);
     }
+    if (best && !chosen) this.previewReason='ambiguous';
+    if (chosen) this.previewReason='selected';
     return chosen;
   }
 
@@ -321,6 +335,15 @@ class BreakView {
     this.audible = playback?.audible ?? !this.native.muted;
     if (covered && !recording && !this.host.isConnected) this.player.append(this.host);
     const source = covered ? this.candidate(heights, adSelector, recording) : undefined;
+    if (!covered || recording) {
+      this.previewReason='';
+      this.previewLoss=undefined;
+    } else if (this.preview && source!==this.preview) {
+      const prior=this.preview;
+      this.previewLoss={reason:!prior.isConnected ? 'removed' : source ? 'replaced' : this.previewReason,
+        height:prior.videoHeight,ready:prior.readyState,paused:prior.paused,error:prior.error?.code||0,
+        frameAgeMs:this.lastFrame ? Math.round(performance.now()-this.lastFrame) : null};
+    }
     const video = recording ? undefined : source;
     if (video !== this.preview || (video && this.slot && !this.slot.contains(video))) {
       this.show(null, '');
@@ -346,6 +369,7 @@ class BreakView {
       this.show(null, '');
       if (source) this.hidePreview(source);
     } else if (!this.lastFrame || performance.now() - this.lastFrame > 2000) {
+      if (video) this.previewReason=this.lastFrame ? 'stalled' : 'awaitingFrame';
       this.show(this.still, this.still ? 'still' : '');
     } else {
       this.syncSound();

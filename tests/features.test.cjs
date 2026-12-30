@@ -321,3 +321,45 @@ test('jump to live requires a sustained stall and an explicit click on a seekabl
   await popup.getByRole('button',{name:'Jump to live'}).click();
   await page.waitForFunction(()=>video.currentTime>=34);
 });
+
+test('VOD off, a stale label clears only after verified delivery and playback beyond the old buffer',async t=>{
+  const {page,popup,send}=await fixture(t);
+  await popup.evaluate(()=>chrome.storage.local.set({vod:false}));
+  await page.waitForSelector('html:not([data-fttv-vod])');
+  const bytes=['init-0',0,1].map(n=>require('node:fs').readFileSync('tests/fixtures/'+n+'.mp4').toString('base64'));
+  await page.evaluate(async bytes=>{
+    const source=new MediaSource();
+    video.src=URL.createObjectURL(source);
+    await new Promise(resolve=>source.onsourceopen=resolve);
+    const sb=source.addSourceBuffer('video/mp4; codecs="avc1.64001f,mp4a.40.2"');
+    window.append=i=>new Promise(resolve=>{
+      sb.onupdateend=resolve;
+      sb.appendBuffer(Uint8Array.from(atob(bytes[i]),c=>c.charCodeAt(0)));
+    });
+    await append(0);await append(1);
+    video.currentTime=2;
+    await video.play();
+    emit('live');
+    window.swap=delivered=>emit('swapped',{height:video.videoHeight,inputHeight:video.videoHeight,source:'site',delivered});
+  },bytes);
+  await send('test-start');
+  await page.evaluate(()=>{
+    const label=document.createElement('div');
+    label.dataset.aTarget='video-ad-countdown';
+    label.textContent='Ad';
+    document.querySelector('.video-player').append(label);
+    swap(false);
+  });
+  await page.waitForSelector('[data-fttv-covered]');
+  assert.equal((await send('test-save')).finalVideo.maskReason,'delivery');
+  await page.evaluate(()=>swap(true));
+  assert.equal((await send('test-save')).finalVideo.maskReason,'buffer');
+  await page.evaluate(async()=>{await append(2);swap(true);});
+  await page.waitForFunction(()=>video.currentTime>4.5);
+  assert.equal(await page.locator('[data-fttv-covered]').count(),1);
+  await page.waitForSelector('[data-fttv-covered]',{state:'detached',timeout:7000});
+  assert.equal((await send('test-save')).finalVideo.maskReason,'confirmedSwap');
+  assert.equal(await popup.evaluate(async()=>(await chrome.storage.local.get('backupProfile')).backupProfile),'site');
+  await page.evaluate(()=>emit('covered'));
+  await page.waitForSelector('[data-fttv-covered]');
+});

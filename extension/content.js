@@ -20,7 +20,45 @@
   const otherFeeds = new Map();
   const heightOf = n => Number.isInteger(n) && n > 0 && n <= 8640 ? n : 0;
 
+  let handoff, favorite = '', maskReason = '';
+  const profile = name => ['embed','frontpage','channel_home_live','autoplay','site','picture-by-picture'].includes(name) ? name : '';
+  function setFavorite(value) {
+    favorite=profile(value);
+    window.dispatchEvent(new CustomEvent('fttv-favorite',{detail:favorite}));
+  }
+
+  // A swap can arrive while IVS is still decoding ads. Require a clean
+  // segment response, a subsequent matching poll and presented frames past
+  // the buffered range observed on confirmation. Fail closed on uncertainty.
+  function confirmedSwap(video, label) {
+    const h=handoff;
+    maskReason=label ? 'label' : status.state==='covered' ? 'covered' : '';
+    if (!h || !video || !label || status.state!=='swapped') return false;
+    maskReason='delivery';
+    if (!h.delivered || h.video!==video || !h.source) return false;
+    maskReason='buffer';
+    if (video.seeking) h.invalid=true;
+    if (video.paused || video.error || video.readyState<3 ||
+        video.videoHeight!==status.height || !video.buffered.length || document.hidden) return false;
+    const q=video.getVideoPlaybackQuality(), frames=q.totalVideoFrames-q.droppedVideoFrames;
+    const clock=video.currentTime;
+    if (h.edge==null) {
+      h.edge=video.buffered.end(video.buffered.length-1);
+      h.clock=clock;
+      h.frames=frames;
+      h.at=performance.now();
+      h.polls=0;
+    }
+    if (clock<h.clock || frames<h.frames) h.invalid=true;
+    if (h.invalid || !h.polls || performance.now()-h.at<1500 ||
+        clock<Math.max(h.edge+0.25,h.clock+1.5) || frames<h.frames+10) return false;
+    maskReason='confirmedSwap';
+    return true;
+  }
+
   function resetPlayback() {
+    handoff=null;
+    maskReason='';
     lastAudible = audioControl = null;
     clearTimeout(expiry);
     clearTimeout(refreshBreak);
@@ -94,7 +132,9 @@
   function previewHeights() {
     const heights = new Set();
     for (const feed of otherFeeds.values()) {
-      if (feed.at < breakStarted || performance.now() - feed.at > 8000) continue;
+      // The preview can start before the main ad label. Retain only a
+      // recently verified feed, and immediately respect a dirty update.
+      if (feed.at < breakStarted-2500 || performance.now() - feed.at > 8000) continue;
       if (feed.state === 'swapped') heights.add(feed.height);
       if (feed.state === 'live') heights.add(feed.input);
     }
@@ -270,7 +310,10 @@
     const eligible = settings.block && settings.vod;
     const primary = mainPlayer();
     const native = mainVideo(primary);
-    const primaryShown = !!primary && adVisible(primary);
+    const label = !!primary && adVisible(primary);
+    if (!label && handoff) handoff.edge=null;
+    const primaryShown = label && !confirmedSwap(native,label);
+    if (!label) maskReason=status.state==='covered' ? 'covered' : '';
     const breaking = settings.block && (status.state === 'search' || status.state === 'covered' ||
       (settings.cover && primaryShown));
     captureSound(native, activeChannel, breaking);
@@ -433,6 +476,9 @@
       if (event.isTrusted && type === 'click' && event.target === view?.button) view.toggleSound();
     }, {capture:true,passive:false});
   }
+  document.addEventListener('seeking',event=>{
+    if (handoff && event.target===handoff.video) { handoff.invalid=true; schedule(); }
+  },true);
   window.addEventListener('fttv-status', ({ detail }) => {
     if (suspended || !hydrated || !detail || !['ready', 'live', 'search', 'swapped', 'covered'].includes(detail.state)) return;
     if (lastChannel !== channel()) render();
@@ -446,6 +492,20 @@
       if (view?.player.hasAttribute('data-fttv-covered')) schedule();
       return;
     }
+    if (detail.state==='swapped') {
+      const video=mainVideo(mainPlayer()), source=profile(detail.source);
+      if (!handoff || handoff.video!==video || handoff.feed!==detail.feed ||
+          handoff.source!==source || status.height!==detail.height || !detail.delivered) {
+        handoff={video,feed:detail.feed,source,polls:0};
+      }
+      handoff.delivered=detail.delivered===true;
+      handoff.polls++;
+      if (source && source!==favorite && handoff.delivered && detail.height===detail.inputHeight &&
+          video && !video.paused && !video.error && video.readyState>=3 && video.videoHeight===detail.height) {
+        setFavorite(source);
+        chrome.storage.local.set({backupProfile:source}).catch(()=>{});
+      }
+    } else handoff=null;
     if (detail.state !== 'search') awaitingResume = false;
     status = { state: detail.state, height: heightOf(detail.height), input:heightOf(detail.inputHeight) };
     clearTimeout(expiry);
@@ -515,7 +575,15 @@
   // decision isn't discarded as secondary by the diagnostic recorder.
   if (window.top===window) midrollTest(channel, adVisible, diagnosticPlayer,
     d => !!(primaryFeed && d.feed && d.feed !== primaryFeed.id && d.replaces !== primaryFeed.id),
-    () => view?.sound, testUnavailable, presentation, () => settings.block);
+    () => view?.sound, testUnavailable, presentation, () => settings.block, () => ({
+      vod:!!settings.vod,coverEnabled:!!settings.cover,preferred:favorite,maskReason,
+      previewLoss:view?.previewLoss,previewFrameCount:view?.preview?.getVideoPlaybackQuality().totalVideoFrames,
+      previewReason:view?.previewReason || '',previewHeight:view?.preview?.videoHeight || 0,
+      previewAgeMs:view?.lastFrame ? Math.round(performance.now()-view.lastFrame) : null,
+      previewReady:view?.preview?.readyState,previewPaused:view?.preview?.paused,
+      cleanDelivered:!!handoff?.delivered,bufferEdge:handoff?.edge,swapPolls:handoff?.polls,
+      swapInvalidated:!!handoff?.invalid,workerState:status.state
+    }));
 
   // Ignore most chat churn. Only watch for media, ad controls and navigation.
   const relevant = playerSelector + ', video, .fttv-recording, .fttv-picture, ' + adSelector + ', ' + displayAdSelector;
@@ -563,11 +631,13 @@
   chrome.storage.local.get(null).then(values => {
     for (const key of Object.keys(defaults)) preferences[key] = values[key] ?? defaults[key];
     for (const name of savedChannels(values)) allowances.add(name);
+    setFavorite(values.backupProfile);
     hydrated = true;
     apply();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if (changes.backupProfile) setFavorite(changes.backupProfile.newValue);
     let changed = false;
     for (const key of Object.keys(defaults)) {
       if (changes[key]) {

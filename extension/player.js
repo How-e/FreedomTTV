@@ -6,7 +6,7 @@
     const original = self.fetch.bind(self);
     const variants = new Map();
     // Diagnostics are opt-in. Paths are compared only inside this worker
-    // and discarded when observation ends. Only aggregate counts leave it.
+    // for counts. Clear measurement history when observation ends.
     let observing = false, observation = 0;
     const markedPaths = new Map(), recentRequests = new Set(), successful = new Set();
     function diagnostic(event) {
@@ -45,9 +45,27 @@
         prefetch:(body.match(/^#EXT-X-TWITCH-PREFETCH:/gm)||[]).length,
         sequence:Number(body.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1] || 0)});
     }
-    let enabled = false;
+    let enabled = false, favorite, limitedUntil = 0, attemptId = 0;
+    function report(stream, fields) {
+      if (observing) diagnostic({state:'probe',channel:stream.channel,feed:stream.feed,
+        replaces:stream.replaces, ...fields});
+    }
+    function skipped(stream, outcome, until=0) {
+      report(stream,{outcome,waitMs:Math.max(0,until-Date.now())});
+    }
+    // Keep only paths in this worker. A successful playlist alone cannot
+    // establish that the decoder has received any replacement media.
+    const mediaPaths = new Map();
+    function track(stream, urls, clean) {
+      for (const url of urls) {
+        mediaPaths.set(key(url),{stream,clean,generation:stream.generation,session:stream.session});
+        if (mediaPaths.size>512) mediaPaths.delete(mediaPaths.keys().next().value);
+      }
+    }
     function clearSearch(stream) {
       stream.generation++;
+      stream.delivered = false;
+      stream.session=null;
       stream.pending?.controller.abort();
       stream.pending = stream.backup = null;
       stream.active = false;
@@ -61,9 +79,11 @@
         successful.clear();
         markedPaths.clear();
       }
+      if (typeof data?.favorite === 'string') favorite = candidates.find(c=>c[1]===data.favorite);
       if (typeof data?.enabled !== 'boolean' || enabled === data.enabled) return;
       enabled = data.enabled;
       if (!enabled) {
+        mediaPaths.clear();
         for (const {stream} of variants.values()) {
           clearSearch(stream);
           stream.preferred = null;
@@ -117,7 +137,7 @@
         const [old] = previous;
         stream.replaces = old.feed;
         stream.preferred = old.preferred;
-        stream.limitedUntil = old.limitedUntil;
+
         stream.incompatible = old.incompatible;
         stream.switched = old.switched;
         stream.offset = old.offset;
@@ -180,23 +200,41 @@
       return body.slice(0, boundary) + body.slice(boundary).replace(/^#EXT-X-TWITCH-PREFETCH:.*(?:\r?\n|$)/gm, '');
     }
 
-    async function read(url, signal, extra) {
+    async function read(url, signal, trace, extra) {
+      const start=Date.now(), stage=trace.stage;
+      trace.http=0;
+      try {
+        return await request(url,signal,trace,extra);
+      } finally {
+        trace[stage+'Ms']=Date.now()-start;
+      }
+    }
+
+    function rateLimit(response) {
+      const value = response.headers.get('Retry-After');
+      const ms = Number.isFinite(Number(value)) ? Number(value)*1000 : Date.parse(value)-Date.now();
+      limitedUntil = Math.max(limitedUntil, Date.now()+Math.max(20000,ms || 0));
+    }
+
+    async function request(url, signal, trace, extra) {
       const response = await original(url.href, {
         ...extra, signal, credentials: 'omit', redirect: 'error',
         referrerPolicy: 'no-referrer', cache: 'no-store'
       });
+      trace.http=response.status;
       if (!response.ok) {
         const error = Error('Unavailable');
         error.status = response.status;
+        if (response.status === 429) rateLimit(response);
         throw error;
       }
       return response.text();
     }
 
-    async function master(channel, [platform, playerType], signal) {
+    async function master(channel, [platform, playerType], signal, trace) {
       // Public web client identifier and the PlaybackAccessToken operation ID.
       // Only signed-out requests. Never collect headers from the page.
-      const data = JSON.parse(await read(new URL('https://gql.twitch.tv/gql'), signal, {
+      const data = JSON.parse(await read(new URL('https://gql.twitch.tv/gql'), signal, trace, {
         method: 'POST',
         headers: { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko' },
         body: JSON.stringify({
@@ -206,16 +244,18 @@
             'ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9' } }
         })
       }));
-      const token = (data.data || data).streamPlaybackAccessToken;
-      if (!token?.signature || !token.value) throw Error('No playback grant');
+      trace.graphqlErrors=Array.isArray(data?.errors) ? data.errors.length : 0;
+      const token = (data?.data || data)?.streamPlaybackAccessToken;
+      if (!token?.signature || !token.value) { trace.outcome='noGrant'; return []; }
+      trace.stage='master';
       const url = new URL('https://usher.ttvnw.net/api/v2/channel/hls/' + channel + '.m3u8');
       url.search = new URLSearchParams({
         allow_source: 'true', fast_bread: 'true', playlist_include_framerate: 'true',
         player: 'twitchweb', supported_codecs: 'avc1', p: String(Math.floor(Math.random() * 1e7)),
         sig: token.signature, token: token.value
       });
-      const playlist = await read(url, signal);
-      if (/^#EXT-X-SESSION-KEY:/m.test(playlist)) return [];
+      const playlist = await read(url, signal, trace);
+      if (/^#EXT-X-SESSION-KEY:/m.test(playlist)) { trace.outcome='protected'; return []; }
       return variantsOf(playlist, url);
     }
 
@@ -227,7 +267,7 @@
       stream.inputHeight = variant.height;
       stream.state = state;
       bus.postMessage({ state, channel: stream.channel, feed: stream.feed, replaces:stream.replaces,
-        inputHeight: variant.height, source, height });
+        inputHeight: variant.height, source, height, delivered:state==='swapped' && !!stream.delivered });
     }
 
     function compatible(choices, variant) {
@@ -251,31 +291,87 @@
       return body.replace(/^#EXT-X-MEDIA-SEQUENCE:\d+/m, '#EXT-X-MEDIA-SEQUENCE:' + mapped);
     }
 
-    async function cleanMedia(backup, variant, stream, signal) {
+    async function cleanMedia(backup, variant, stream, signal, trace) {
+      if (trace.outcome) return;
+      trace.stage='variant';
+      trace.variants=backup.choices.length;
+      trace.matching=backup.choices.filter(v=>v.codec===variant.codec).length;
+      if (!backup.choices.length) { trace.outcome ||= 'emptyMaster'; return; }
       const choice = compatible(backup.choices, variant);
       if (!choice) {
-        if (observing && backup.choices.length) {
+        trace.outcome=backup.choices.some(v=>v.codec===variant.codec) ? 'height' : 'codec';
+        if (observing) {
           const sameCodec = backup.choices.some(v=>v.codec===variant.codec);
           diagnostic({state:'incompatible',channel:stream.channel,feed:stream.feed,source:backup.source,sameCodec});
         }
         return;
       }
-      let body = await read(choice.url, signal);
+      trace.stage='media';
+      trace.height=choice.height;
+      let body = await read(choice.url, signal, trace);
+      trace.stage='validation';
       const result = inspect(body);
-      if (!result?.live || result.dirty || result.weak || (stream.mapped != null && stream.mapped !== result.mapped)) return;
+      if (!result) {
+        trace.outcome=/^#EXT-X-(?:KEY|SESSION-KEY):/m.test(body) ? 'protected' : 'invalidMedia';
+        return;
+      }
+      trace.live=result.segments.filter(s=>s.live).length;
+      trace.ads=result.segments.filter(s=>s.ad).length;
+      trace.reason=result.reason;
+      // A speculative ad after a discontinuity is stripped by cleanHints.
+      // Never use a mixed playlist, even when its newest segment is live.
+      const deferred=result.allLive && !result.marked && result.adHint &&
+        body.lastIndexOf('\n#EXT-X-DISCONTINUITY')>body.lastIndexOf('\n#EXTINF:');
+      if (result.dirty && !deferred) trace.outcome='adEvidence';
+      else if (result.weak) trace.outcome='weak';
+      else if (!result.allLive) trace.outcome='unclassified';
+      else if (stream.mapped != null && stream.mapped !== result.mapped) trace.outcome='container';
+      if (trace.outcome) return;
       body = cleanHints(body, result);
       if (/^#EXT-X-(?:KEY|SKIP|PART|PRELOAD-HINT|RENDITION-REPORT|SESSION-KEY):/m.test(body) ||
-          /^#(?!EXT-X-MAP:).*?\bURI=/m.test(body)) return;
+          /^#(?!EXT-X-MAP:).*?\bURI=/m.test(body)) { trace.outcome='unsupported'; return; }
       // The IVS client resolves relative references against the *original* URL.
       const absolute = uri => {
         const url = new URL(uri, choice.url);
-        if (!trusted(url)) throw Error('Unexpected CDN');
+        if (!trusted(url)) { trace.outcome='untrusted'; throw Error('Unexpected CDN'); }
         return url.href;
       };
       const text = body.replace(/^(#EXT-X-TWITCH-PREFETCH:)?([^#\s][^\r\n]*)/gm,
         (_, tag, uri) => (tag || '') + absolute(uri))
         .replace(/^(#EXT-X-MAP:.*?\bURI=")([^"]+)"/gm, (_, prefix, uri) => prefix + absolute(uri) + '"');
-      return { text, height: choice.height, source: backup.source };
+      return { text, height: choice.height, source: backup.source,
+        urls:result.segments.map(s=>new URL(s.uri,choice.url)) };
+    }
+
+    async function attempt(stream, variant, candidate, cached, signal, timeout) {
+      const controller=new AbortController();
+      const started=Date.now(), id=++attemptId, session=observation;
+      const trace={id,source:candidate[1],cached:!!cached,input:variant.height,
+        stage:cached ? 'media' : 'grant',timeout};
+      report(stream,{...trace,outcome:'started'});
+      const abort=()=>controller.abort();
+      signal.addEventListener('abort',abort,{once:true});
+      const timer=setTimeout(()=>{ trace.outcome='timeout'; abort(); },timeout);
+      try {
+        if (Date.now()<limitedUntil) { trace.outcome='limited'; return; }
+        const backup=cached || {candidate,source:candidate[1],
+          choices:await master(stream.channel,candidate,controller.signal,trace)};
+        if (controller.signal.aborted) return;
+        const result=await cleanMedia(backup,variant,stream,controller.signal,trace);
+        if (controller.signal.aborted) return;
+        if (result) trace.outcome='clean';
+        return {backup,result};
+      } catch (error) {
+        if (error.status) trace.http=error.status;
+        trace.outcome ||= error.status===429 ? 'rateLimit' : error.status ? 'http' :
+          error.name==='SyntaxError' ? 'invalidResponse' : 'network';
+      } finally {
+        signal.removeEventListener('abort',abort);
+        clearTimeout(timer);
+        if (signal.aborted && !['timeout','rateLimit'].includes(trace.outcome)) trace.outcome='cancelled';
+        if (session===observation) report(stream,{...trace,ms:Date.now()-started,
+          waitMs:Math.max(0,limitedUntil-Date.now())});
+      }
     }
 
     // Give the first profile a short head start. A rejection or a slow
@@ -298,12 +394,12 @@
         async function probe(candidate) {
           const controller = new AbortController();
           running.add(controller);
-          const timer = setTimeout(() => controller.abort(), 1100);
           try {
-            const choices = await master(stream.channel, candidate, controller.signal);
-            if (controller.signal.aborted) return;
-            const backup = { choices, source: candidate[1], candidate };
-            const result = await cleanMedia(backup, variant, stream, controller.signal);
+            const probeResult=await attempt(stream,variant,candidate,null,controller.signal,1600);
+            if (finished || controller.signal.aborted) return;
+            if (Date.now()<limitedUntil) { finish(best); return; }
+            if (!probeResult) return;
+            const {backup,result}=probeResult, {choices}=backup;
             // Every profile requests AVC. Once the server confirms AVC-only
             // output, stop repeating that negotiation for HEVC on this master.
             if (!finished && !controller.signal.aborted && !result &&
@@ -321,13 +417,7 @@
               if (result.height === variant.height || deadline - Date.now() < 170) finish(best);
               else grace ??= setTimeout(() => finish(best), 140);
             }
-          } catch (error) {
-            if (!finished && error.status === 429) {
-              stream.limitedUntil = Date.now() + 20000;
-              finish(best);
-            }
           } finally {
-            clearTimeout(timer);
             running.delete(controller);
             slots = 2;
             pump();
@@ -347,43 +437,40 @@
     }
 
     async function findClean(stream, variant, signal, deadline, cachedOnly) {
-      if (Date.now() < stream.limitedUntil) return;
+      if (Date.now()<limitedUntil) return skipped(stream,'limited',limitedUntil);
       if (stream.backup) {
-        // Don't let an unresponsive cached playlist consume the entire
-        // poll. Leave room to change sessions before releasing an ad.
-        const cached = new AbortController();
-        const cancel = () => cached.abort();
-        signal.addEventListener('abort', cancel, {once:true});
-        const timeout = setTimeout(cancel, 850);
-        try {
-          const result = await cleanMedia(stream.backup, variant, stream, cached.signal);
-          if (result && !cached.signal.aborted) return result;
-        } catch (error) {
-          if (!signal.aborted && error.status === 429) stream.limitedUntil = Date.now() + 20000;
-        } finally {
-          clearTimeout(timeout);
-          signal.removeEventListener('abort', cancel);
-        }
+        const cached=stream.backup;
+        const hit=await attempt(stream,variant,cached.candidate,cached,signal,1100);
         if (signal.aborted) return;
-        stream.preferred = null;
-        stream.backup = null;
+        if (hit?.result) return hit.result;
+        stream.preferred = stream.backup = null;
+        stream.delivered=false;
+        stream.retryAt=0;
       }
-      if (cachedOnly || Date.now() < stream.retryAt || Date.now() < stream.limitedUntil || signal.aborted) return;
-      // Spend the first rotation before falling back to VOD. Later checks
-      // remain small when the entire channel is carrying the same break.
+      if (cachedOnly) return skipped(stream,'historical');
+      if (Date.now()<limitedUntil) return skipped(stream,'limited',limitedUntil);
+      if (Date.now()<stream.retryAt) return skipped(stream,'cooldown',stream.retryAt);
+      if (signal.aborted) return;
+      // Rotate pairs after the initial pass. Polls drive retries, so a
+      // closed player never generates background traffic.
       const remaining = candidates.length - stream.next;
-      stream.retryAt = Date.now() + (remaining > 0 ? 4800 : 20000);
+      stream.retryAt = Date.now()+3000;
       const winner = await search(stream, variant, signal, remaining > 0 ? remaining : 2, deadline);
       if (signal.aborted || !enabled || !stream.active) return;
       if (winner) {
+        stream.session=null;
+        stream.delivered=false;
         stream.backup = winner.backup;
         stream.preferred = winner.result.height === variant.height ? winner.backup.candidate : null;
         // A working session may turn dirty on the very next poll. Spend
         // the unused portion of this rotation immediately if that happens.
-        if (stream.next < candidates.length) stream.retryAt = 0;
+        stream.retryAt = 0;
         return winner.result;
       }
-      if (stream.next >= candidates.length) stream.retryAt = Date.now() + 20000;
+      if (stream.next >= candidates.length) {
+        stream.retryAt=Date.now()+(stream.next<12 ? 6000 : 10000);
+      }
+      skipped(stream,'exhausted',Math.max(stream.retryAt,limitedUntil));
     }
 
     // IVS can cancel one rendition as it changes quality. Keep a shared
@@ -399,6 +486,7 @@
           });
       }
       const task = stream.pending;
+      if (task.users) skipped(stream,'shared');
       task.users++;
       let cancel;
       const cancelled = new Promise(resolve => { cancel = () => resolve(); });
@@ -407,7 +495,7 @@
         const result = await Promise.race([task.result, cancelled]);
         if (signal.aborted || task.controller.signal.aborted || !result) return;
         if (variant === task.variant) return result;
-        if (stream.backup) return cleanMedia(stream.backup, variant, stream, signal);
+        if (stream.backup) return (await attempt(stream,variant,stream.backup.candidate,stream.backup,signal,1100))?.result;
       } finally {
         signal.removeEventListener('abort', cancel);
         if (!--task.users && stream.pending === task) {
@@ -420,7 +508,10 @@
 
     async function processMedia(entry, text, info, requestSignal) {
       const { stream, variant } = entry;
-      if (!info || requestSignal?.aborted) return;
+      if (!info || requestSignal?.aborted) {
+        if (enabled) skipped(stream,info ? 'aborted' : 'invalidPrimary');
+        return;
+      }
       // Once a replacement establishes a numbering offset, IVS must see that
       // timeline even on a failed backup, a mixed tail or a mid-break disable.
       // Without both sequence tags align() leaves the playlist untouched.
@@ -443,6 +534,7 @@
         stream.active = true;
         // Retain only the profile name across breaks in this master.
         // Always request a fresh grant and verify the new media.
+        stream.preferred ||= favorite;
         stream.order = stream.preferred ?
           [stream.preferred, ...candidates.filter(c => c !== stream.preferred)] : candidates;
         // Permit a speculative recording lookup only for an actual ad edge.
@@ -450,23 +542,29 @@
       }
       const controller = new AbortController();
       const generation = stream.generation;
-      const abort = () => controller.abort();
+      const abort = () => { skipped(stream,'aborted'); controller.abort(); };
       requestSignal?.addEventListener('abort', abort, { once: true });
-      const timeout = setTimeout(abort, 2300);
+      const timeout = setTimeout(()=>{ skipped(stream,'deadline'); controller.abort(); }, 2300);
       try {
         const incompatible = stream.incompatible?.codec === variant.codec && Date.now() < stream.incompatible.until;
+        if (incompatible) skipped(stream,'codecCooldown',stream.incompatible.until);
         const replacement = !incompatible && await replacementFor(stream, variant, controller.signal, info.historical);
         if (!enabled || !stream.active || generation !== stream.generation || requestSignal?.aborted) return;
         if (replacement) {
+          stream.session ||= {};
+          track(stream,replacement.urls,true);
           announce(entry, 'swapped', replacement.source, replacement.height);
           return align(stream, replacement.text, true);
         }
-      } catch { /* Fall through to local masking. */ }
+      } catch { skipped(stream,'internal'); }
       finally {
         clearTimeout(timeout);
         requestSignal?.removeEventListener('abort', abort);
       }
       if (enabled && stream.active && generation === stream.generation && !requestSignal?.aborted) {
+        stream.delivered=false;
+        stream.session=null;
+        track(stream,info.segments.filter(s=>s.ad).map(s=>new URL(s.uri,variant.url)),false);
         announce(entry, info.tailLive ? 'live' : 'covered', '', variant.height);
         return align(stream, cleanHints(text, info), false);
       }
@@ -484,8 +582,43 @@
           }
         } catch { /* Never change the player's request on a measurement error. */ }
       }
-      const response = await original(input, init);
-      if (!response.ok) return response;
+      let segment;
+      if (mediaPaths.size) {
+        try { segment=mediaPaths.get(key(new URL(input instanceof Request ? input.url : input,self.location.href))); }
+        catch { /* pass through */ }
+      }
+      let response;
+      try { response=await original(input,init); }
+      catch (error) {
+        if (segment?.clean && segment.session && segment.stream.session===segment.session) {
+          segment.stream.delivered=false;
+          if (observing && epoch===observation) report(segment.stream,{outcome:'segmentError'});
+        }
+        throw error;
+      }
+      if (segment && enabled && segment.generation===segment.stream.generation) {
+        const {stream,clean}=segment;
+        if (clean && stream.session && stream.session===segment.session && stream.state==='swapped') {
+          stream.delivered=response.ok && response.status!==204;
+          if (response.status===429) rateLimit(response);
+          if (epoch===observation) report(stream,{outcome:'segment',http:response.status,
+            source:stream.backup?.source,waitMs:Math.max(0,limitedUntil-Date.now())});
+          // A playable playlist can still point to forbidden or expired media.
+          if ([401,403,404,410,429].includes(response.status)) {
+            stream.session=stream.backup=stream.preferred=null;
+          }
+        }
+        if (!clean) stream.delivered=false;
+      }
+      if (!response.ok) {
+        if (observing) {
+          try {
+            const entry=variants.get(key(new URL(input instanceof Request ? input.url : input,self.location.href)));
+            if (entry) report(entry.stream,{outcome:'primaryHttp',http:response.status});
+          } catch { /* preserve the original response */ }
+        }
+        return response;
+      }
       try {
         if (measured && observing && observation === epoch && response.status !== 204)
           recordPath(measured,successful,'segmentResponse');
@@ -526,14 +659,19 @@
   const name = 'freedomttv-' + crypto.randomUUID();
   const bus = new BroadcastChannel(name);
   let enabled = false;
-  let observe = false;
+  let observe = false, favorite = '';
   bus.onmessage = ({ data }) => {
-    if (data?.state === 'ready') bus.postMessage({ enabled, observe });
+    if (data?.state === 'ready') bus.postMessage({ enabled, observe, favorite });
     window.dispatchEvent(new CustomEvent('fttv-status', { detail: data }));
   };
   window.addEventListener('fttv-observe', event => {
     observe = event.detail === true;
     bus.postMessage({observe});
+  });
+  window.addEventListener('fttv-favorite', event => {
+    if (typeof event.detail !== 'string' || event.detail.length>32) return;
+    favorite=event.detail;
+    bus.postMessage({favorite});
   });
   window.addEventListener('fttv-enable', event => {
     enabled = event.detail === true;
