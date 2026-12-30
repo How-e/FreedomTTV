@@ -4,6 +4,11 @@
 
 <h1 align="center">FreedomTTV</h1>
 
+<p align="center">
+  ⚠️ <strong>Brave Shields can prevent FreedomTTV from loading a backup stream.</strong>
+  See&nbsp;<a href="#other-ad-blockers">Other&nbsp;ad&nbsp;blockers</a>.
+</p>
+
 <p align="center">Block Twitch ads and customize your stream layout in Brave, Chrome and Edge.</p>
 
 <p align="center">
@@ -29,6 +34,15 @@ Playback goes directly to Twitch and its delivery networks. Settings and counter
 1. Open the [latest release](https://github.com/How-e/FreedomTTV/releases/latest), download the `FreedomTTV-*.zip` file under **Assets** and extract it.
 2. Open your browser’s extensions page and enable **Developer mode**.
 3. Choose **Load unpacked**, select the extracted folder containing `manifest.json` and refresh Twitch.
+
+## Other ad blockers
+
+**Brave Shields** can interfere with backup streams when **Trackers & ads blocking** is set to **Aggressive**. If FreedomTTV hides and mutes ad breaks instead of switching streams, try one of these options and reload Twitch.
+
+- **Keep Aggressive blocking elsewhere.** On Twitch, click the lion icon in the address bar and turn off Shields for Twitch only. This also turns off other Shields protections on Twitch.
+- **Keep Shields on.** Open **Settings → Shields** in Brave and set **Trackers & ads blocking** to **Standard** globally. This changes the default for all sites. Switching to Standard on Twitch alone may not be enough.
+
+**uBlock Origin Lite** worked alongside FreedomTTV in our tests. You can leave it enabled.
 
 ## Updates
 
