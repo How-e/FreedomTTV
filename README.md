@@ -26,12 +26,12 @@ Playback goes directly to Twitch and its delivery networks. Settings and counter
 
 ## Install
 
-1. [Download the source ZIP](https://github.com/How-e/FreedomTTV/archive/refs/heads/main.zip) and extract it.
+1. Open the [latest release](https://github.com/How-e/FreedomTTV/releases/latest), download the `FreedomTTV-*.zip` file under **Assets** and extract it.
 2. Open your browser’s extensions page and enable **Developer mode**.
-3. Choose **Load unpacked**, select the `extension` folder and refresh Twitch.
+3. Choose **Load unpacked**, select the extracted folder containing `manifest.json` and refresh Twitch.
 
 ## Updates
 
 When a new version is available, click the **update link** in the popup to review the [release](https://github.com/How-e/FreedomTTV/releases). To install it, extract the extension ZIP into the same folder, click **Reload** on the extensions page and refresh Twitch.
 
-**Settings** lets you check now or turn off daily checks. GitHub may need you to sign in to see private releases. Nothing installs automatically.
+**Settings** lets you check now or turn off daily checks. No GitHub account is required. Nothing installs automatically.

@@ -212,9 +212,10 @@ test('reject expired backups, try next profile and resolve relative HLS referenc
   const h = await setup({alt: () => ++attempts === 1 ? ad :
     '#EXTM3U\r\n#EXT-X-MAP:URI="init.mp4"\r\n#EXTINF:2.0,live\r\n1.m4s\r\n#EXT-X-TWITCH-PREFETCH:2.m4s\r\n'});
   const body = await h.poll();
-  assert.match(body, /URI="https:\/\/alt.playlist.ttvnw.net\/v1\/playlist\/init.mp4"/);
-  assert.match(body, /https:\/\/alt.playlist.ttvnw.net\/v1\/playlist\/1.m4s/);
-  assert.match(body, /PREFETCH:https:\/\/alt.playlist.ttvnw.net\/v1\/playlist\/2.m4s/);
+  const lines = body.split(/\r?\n/);
+  assert.ok(lines.includes('#EXT-X-MAP:URI="https://alt.playlist.ttvnw.net/v1/playlist/init.mp4"'));
+  assert.ok(lines.includes('https://alt.playlist.ttvnw.net/v1/playlist/1.m4s'));
+  assert.ok(lines.includes('#EXT-X-TWITCH-PREFETCH:https://alt.playlist.ttvnw.net/v1/playlist/2.m4s'));
   assert.ok(attempts >= 2 && attempts <= 3);
 });
 
