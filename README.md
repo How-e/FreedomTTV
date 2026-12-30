@@ -35,3 +35,7 @@ Playback goes directly to Twitch and its delivery networks. Settings and counter
 When a new version is available, click the **update link** in the popup to review the [release](https://github.com/How-e/FreedomTTV/releases). To install it, extract the extension ZIP into the same folder, click **Reload** on the extensions page and refresh Twitch.
 
 **Settings** lets you check now or turn off daily checks. No GitHub account is required. Nothing installs automatically.
+
+## License
+
+FreedomTTV uses the [MIT License](LICENSE). The bundled [hls.js](extension/vendor/hls.LICENSE.txt) library uses [Apache 2.0](extension/vendor/Apache-2.0.txt).

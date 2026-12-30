@@ -20,8 +20,10 @@ if ($package.version -ne $version) { throw 'Manifest and package versions differ
 $names = @('manifest.json','popup.html','popup.css','popup.js','updates.js','update-settings.js','settings.js','counter.js','content.js','site.css',
     'recording.js','recording-player.js','break-view.js','midroll.js','player.js','icons/16.png','icons/32.png','icons/48.png',
     'icons/128.png','vendor/hls.light.min.js','vendor/hls.LICENSE.txt','vendor/Apache-2.0.txt')
-foreach ($name in $names) {
-    $file = Get-Item -LiteralPath (Join-Path $source $name)
+$files = [ordered]@{ 'LICENSE' = (Join-Path $root 'LICENSE') }
+foreach ($name in $names) { $files[$name] = Join-Path $source $name }
+foreach ($name in $files.Keys) {
+    $file = Get-Item -LiteralPath $files[$name]
     if ($file.LinkType -or $file.Directory.LinkType) { throw "Unexpected link in $name" }
 }
 $dest = New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist')
@@ -29,19 +31,19 @@ $archive = Join-Path $dest.FullName "FreedomTTV-$version.zip"
 $temp = Join-Path $dest.FullName ([guid]::NewGuid().ToString() + '.zip')
 $zip = [System.IO.Compression.ZipFile]::Open($temp, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($name in $names) {
-        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $source $name), $name) | Out-Null
+    foreach ($name in $files.Keys) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $files[$name], $name) | Out-Null
     }
 } finally { $zip.Dispose() }
 $zip = [System.IO.Compression.ZipFile]::OpenRead($temp)
 try {
-    if ($zip.Entries.Count -ne $names.Count) { throw 'Unexpected archive contents' }
-    foreach ($name in $names) {
+    if ($zip.Entries.Count -ne $files.Count) { throw 'Unexpected archive contents' }
+    foreach ($name in $files.Keys) {
         $entry = $zip.GetEntry($name)
         if (!$entry) { throw "Missing $name" }
         $stream = $entry.Open()
         try {
-            if ((Get-StreamDigest $stream) -ne (Get-PathDigest (Join-Path $source $name))) {
+            if ((Get-StreamDigest $stream) -ne (Get-PathDigest $files[$name])) {
                 throw "Packaged file mismatch for $name"
             }
         } finally { $stream.Dispose() }
