@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "FreedomTTV",
   "description": "Block ads on Twitch live streams, choose which channels to support and customize your layout.",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "background": { "service_worker": "counter.js" },
   "minimum_chrome_version": "111",
   "permissions": ["storage", "alarms"],

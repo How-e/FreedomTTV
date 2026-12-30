@@ -493,14 +493,14 @@
       return;
     }
     if (detail.state==='swapped') {
-      const video=mainVideo(mainPlayer()), source=profile(detail.source);
+      const video=mainVideo(mainPlayer()), source=detail.source==='secondary' ? 'secondary' : profile(detail.source);
       if (!handoff || handoff.video!==video || handoff.feed!==detail.feed ||
           handoff.source!==source || status.height!==detail.height || !detail.delivered) {
         handoff={video,feed:detail.feed,source,polls:0};
       }
       handoff.delivered=detail.delivered===true;
       handoff.polls++;
-      if (source && source!==favorite && handoff.delivered && detail.height===detail.inputHeight &&
+      if (source && source!=='secondary' && source!==favorite && handoff.delivered && detail.height===detail.inputHeight &&
           video && !video.paused && !video.error && video.readyState>=3 && video.videoHeight===detail.height) {
         setFavorite(source);
         chrome.storage.local.set({backupProfile:source}).catch(()=>{});

@@ -21,12 +21,27 @@ function midrollTest(channel, adVisible,
       'signed-in controls visible' : 'unknown';
   };
   const feeds=new Map();
-  const profiles=['embed','site','frontpage','autoplay','channel_home_live','picture-by-picture'];
+  const profiles=['secondary','embed','site','frontpage','autoplay','channel_home_live','picture-by-picture'];
   const reasons=['title','path','corroborated','marker','prefetch','weak'];
   const outcomes=['started','clean','noGrant','emptyMaster','protected','height','codec','invalidMedia',
     'adEvidence','weak','unclassified','container','unsupported','untrusted','timeout','cancelled',
     'network','http','invalidResponse','rateLimit','limited','historical','cooldown','exhausted',
-    'codecCooldown','segment','deadline','shared','aborted','invalidPrimary','segmentError','internal','primaryHttp'];
+    'codecCooldown','segment','deadline','shared','aborted','invalidPrimary','segmentError','internal','primaryHttp','noEligiblePeer','selected'];
+  const methods=['fresh','retained','secondary','lower','active'];
+  const progress=['first','cleared','unchanged','advanced','rollback','newTail','changed','renditionChanged'];
+  function windowFields(d) {
+    const sequence=value=>Number.isSafeInteger(value) && value>=0 ? value : null;
+    const fields={seq:sequence(d.seq ?? d.sequence),liveSeq:sequence(d.liveSeq),
+      roll:['preroll','midroll','mixed','unmarkedAdOnly'].includes(d.roll) ? d.roll : 'unknown',
+      dateRange:d.dateRange===true,cueOut:d.cueOut===true,stitched:d.stitched===true,
+      adHint:d.adHint===true,historical:d.historical===true,discontinuities:bounded(d.discontinuities),
+      windowMs:bounded(d.windowMs,1e9),adMs:bounded(d.adMs,1e9),segmentCount:bounded(d.segmentCount),
+      durationsMs:[]};
+    if (Array.isArray(d.durationsMs)) {
+      for (let i=0;i<Math.min(128,d.durationsMs.length);i++) fields.durationsMs.push(bounded(d.durationsMs[i],1e7));
+    }
+    return fields;
+  }
   function evidence(d, side) {
     const probe=d.state==='probe';
     if (probe ? !outcomes.includes(d.outcome) :
@@ -44,13 +59,30 @@ function midrollTest(channel, adVisible,
       reason:reasons.includes(d.reason) ? d.reason : ''};
     if (probe) {
       data.outcomes[d.outcome]=(data.outcomes[d.outcome]||0)+1;
-      Object.assign(item,{id:bounded(d.id,1e9),outcome:d.outcome,cached:d.cached===true,
+      const method=methods.includes(d.method) ? d.method : '';
+      if (method) {
+        const summary=side ? data.methods.secondary : data.methods.main;
+        const counts=summary[method] ||= {};
+        counts[d.outcome]=(counts[d.outcome]||0)+1;
+      }
+      if (d.segmentCount) Object.assign(item,windowFields(d));
+      for (const flag of ['sameAsLastFresh','sameAsPrimary']) {
+        if (typeof d[flag]==='boolean') item[flag]=d[flag];
+      }
+      for (const field of ['elapsedSinceCheckMs','newSegments','peerAgeMs']) {
+        if (d[field]!=null) item[field]=bounded(d[field],1e9);
+      }
+      if (['notInWorker','notVerified','expired','height','codec','container'].includes(d.peerReason))
+        item.peerReason=d.peerReason;
+      Object.assign(item,{method,sessionId:bounded(d.sessionId,1e9),ageMs:bounded(d.ageMs,1e9),
+        round:bounded(d.round),progress:progress.includes(d.progress) ? d.progress : '',
+        id:bounded(d.id,1e9),outcome:d.outcome,cached:d.cached===true,
         stage:['grant','master','variant','media','validation'].includes(d.stage) ? d.stage : '',
         grantMs:bounded(d.grantMs,1e7),masterMs:bounded(d.masterMs,1e7),mediaMs:bounded(d.mediaMs,1e7),
         variants:bounded(d.variants),matching:bounded(d.matching),graphqlErrors:bounded(d.graphqlErrors),
         ms:bounded(d.ms,1e7),http:bounded(d.http,599),timeout:bounded(d.timeout),
         waitMs:bounded(d.waitMs,Number.MAX_SAFE_INTEGER)});
-    } else Object.assign(item,{state:d.state,seq:bounded(d.sequence,Number.MAX_SAFE_INTEGER),
+    } else Object.assign(item,{...(d.state==='measurement' ? windowFields(d) : {}),state:d.state,
       codec:['avc1','avc3','hvc1','hev1','av01','vp09'].includes(d.codec) ? d.codec : 'other',
       historical:d.historical===true,stitched:d.stitched===true,delivered:d.delivered===true});
     list.push(item);
@@ -298,7 +330,7 @@ function midrollTest(channel, adVisible,
       const mode=[!!ads,!!live,client,d.stitched===true,codec,height,reason,d.historical===true,d.adHint===true].join(',');
       if (mode!==data.lastMode) captureVideo=true;
       if (mode!==data.lastMode || (ads && d.unique>0)) {
-        note('playlist',{live,ads,seq,client,codec,height,reason,historical:d.historical===true,adHint:d.adHint===true,
+        note('playlist',{...windowFields(d),live,ads,seq,client,codec,height,reason,historical:d.historical===true,adHint:d.adHint===true,
           weak:bounded(d.weak),stitched:d.stitched===true,
           mid:d.mid===true,pre:d.pre===true,discontinuities:bounded(d.discontinuities),prefetch:bounded(d.prefetch)});
         data.lastMode=mode;
@@ -335,7 +367,7 @@ function midrollTest(channel, adVisible,
       baseline=lastPoll=lastSequence=firstLive=cleanSince=currentAd=lastState=lastClock=lastFrames=null;
       lastSampleAt=lastVideo=lastPresented=lastFeed=null;
       cueActive=captureVideo=false;
-      data={probes:[],secondary:[],outcomes:{},discardedProbes:0,discardedSecondary:0,
+      data={probes:[],secondary:[],methods:{main:{},secondary:{}},outcomes:{},discardedProbes:0,discardedSecondary:0,
         version:chrome.runtime.getManifest().version,sessionUI:signedIn(),elapsed:0,polls:0,
         playbackSeconds:{native:0,backup:0,lowerBackup:0,vod:0,preview:0,still:0,masked:0,
           paused:0,buffering:0,frozen:0,unknown:0},

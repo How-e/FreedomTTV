@@ -363,3 +363,66 @@ test('VOD off, a stale label clears only after verified delivery and playback be
   await page.evaluate(()=>emit('covered'));
   await page.waitForSelector('[data-fttv-covered]');
 });
+
+test('VOD off, the exported report links a fresh ad-only session to a clean recheck and segment', {timeout:25000},async t=>{
+  const {ctx,page,popup,send}=await fixture(t);
+  await popup.evaluate(()=>chrome.storage.local.set({vod:false}));
+  await page.waitForSelector('html:not([data-fttv-vod])');
+  const master='https://usher.ttvnw.net/api/channel/hls/example.m3u8';
+  const edge='https://edge.playlist.ttvnw.net/';
+  let grants=0,ads=false,ready=false,recordings=0;
+  await ctx.route(/^https:\/\/(assets\.twitch\.tv|usher\.ttvnw\.net|edge\.playlist\.ttvnw\.net|gql\.twitch\.tv)\//,r=>{
+    const req=r.request(),url=new URL(req.url());
+    const reply=(body,contentType='text/plain')=>r.fulfill({body,contentType,headers:{
+      'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*','Access-Control-Allow-Methods':'POST'}});
+    if(req.method()==='OPTIONS')return reply('');
+    if(url.host==='assets.twitch.tv')return reply('onmessage=async e=>postMessage(await (await fetch(e.data)).text())','text/javascript');
+    if(url.host==='gql.twitch.tv'){
+      if(!JSON.parse(req.postData()).variables.isLive) recordings++;
+      return reply(JSON.stringify({data:{streamPlaybackAccessToken:{signature:'private',value:'private'+(++grants)}}}));
+    }
+    if(url.host==='usher.ttvnw.net'){
+      const name=url.searchParams.get('token')||'main';
+      return reply('#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1280x720,CODECS="avc1.4D402A"\n'+edge+name+'.m3u8');
+    }
+    if(url.pathname==='/clean.ts') return reply('ok');
+    const original=url.pathname==='/main.m3u8';
+    const dirty=original ? ads : !ready;
+    return reply('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n'+(dirty?
+      '#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",X-ROLL="'+(original?'MIDROLL':'PREROLL')+'"\n'+
+      [1,2,3].map(i=>'#EXTINF:2,Amazon|private\nprivate'+i+'.ts\n').join('') :
+      '#EXTINF:2,live\nclean.ts\n'));
+  });
+  await page.evaluate(async master=>{
+    await makeStream();
+    const worker=new Worker(URL.createObjectURL(new Blob(["importScripts('https://assets.twitch.tv/assets/amazon-ivs-wasmworker.min-test.js')"])));
+    window.fetchInWorker=u=>new Promise(done=>{worker.onmessage=e=>done(e.data);worker.postMessage(u)});
+    await fetchInWorker(master);
+  },master);
+  const poll=(name='main.m3u8')=>page.evaluate(url=>fetchInWorker(url),edge+name);
+  await send('test-start');
+  await poll();
+  ads=true;
+  assert.match(await poll(),/MIDROLL/);
+  await page.waitForSelector('[data-fttv-covered]');
+  assert.equal(grants,6);
+  await page.waitForTimeout(6150);
+  ready=true;
+  assert.match(await poll(),/clean\.ts/);
+  await poll('clean.ts');
+  await poll();
+  await page.waitForSelector('[data-fttv-covered]',{state:'detached'});
+  const report=await send('test-save');
+  assert.equal(report.finalVideo.vod,false);
+  assert.equal(report.finalVideo.cleanDelivered,true);
+  assert.equal(report.methods.main.fresh.adEvidence,6);
+  assert.equal(report.methods.main.retained.selected,1);
+  const winner=report.probes.find(e=>e.outcome==='selected');
+  const chain=report.probes.filter(e=>e.sessionId===winner.sessionId);
+  assert.ok(chain.some(e=>e.roll==='preroll' && e.ads===3 && e.adMs===6000));
+  assert.ok(chain.some(e=>e.progress==='cleared' && e.ageMs>=6000 && e.method==='retained'));
+  assert.ok(chain.some(e=>e.outcome==='segment' && e.http===200));
+  assert.doesNotMatch(JSON.stringify(report),/private|https:|\.ttvnw|example|Amazon/);
+  assert.equal(grants,6);
+  assert.equal(recordings,0);
+});

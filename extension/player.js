@@ -37,6 +37,7 @@
       const {codec,height} = entry.variant;
       bus.postMessage({state:'measurement', channel, feed, replaces:entry.stream.replaces,
         live, ads, unique, matched, responses, height, reason:info.reason, weak:info.weak,
+        ...windowStats(body,info),
         historical:info.historical, adHint:info.adHint,
         codec:['avc1','avc3','hvc1','hev1','av01','vp09'].includes(codec) ? codec : 'other',
         maf:body.includes('twitch-maf-ad'), stitched:info.marked,
@@ -64,6 +65,8 @@
     }
     function clearSearch(stream) {
       stream.generation++;
+      stream.retained=stream.peer=stream.freshTails=stream.primaryTail=null;
+      stream.round=0;
       stream.delivered = false;
       stream.session=null;
       stream.pending?.controller.abort();
@@ -78,6 +81,13 @@
         recentRequests.clear();
         successful.clear();
         markedPaths.clear();
+        for (const {stream} of variants.values()) {
+          stream.freshTails?.clear();
+          stream.primaryTail=null;
+          for (const backup of [...(stream.retained || []),stream.backup,stream.peer]) {
+            if (backup?.last) backup.last={choice:backup.last.choice};
+          }
+        }
       }
       if (typeof data?.favorite === 'string') favorite = candidates.find(c=>c[1]===data.favorite);
       if (typeof data?.enabled !== 'boolean' || enabled === data.enabled) return;
@@ -86,6 +96,7 @@
         mediaPaths.clear();
         for (const {stream} of variants.values()) {
           clearSearch(stream);
+          stream.lastClean=null;
           stream.preferred = null;
           stream.incompatible = null;
           stream.state = '';
@@ -137,7 +148,6 @@
         const [old] = previous;
         stream.replaces = old.feed;
         stream.preferred = old.preferred;
-
         stream.incompatible = old.incompatible;
         stream.switched = old.switched;
         stream.offset = old.offset;
@@ -166,7 +176,8 @@
           lastAd = match.index;
           reason = ad;
         }
-        segments.push({uri,ad,live:!ad && /^live$/i.test(title)});
+        const ms=Math.round(Number(match[0].slice(8,match[0].indexOf(',')))*1000);
+        segments.push({uri,ad,ms:Number.isSafeInteger(ms) ? ms : 0,live:!ad && /^live$/i.test(title)});
       }
       if (!segments.length) return null;
       const adHint = [...text.matchAll(/^#EXT-X-TWITCH-PREFETCH:(.*)$/gm)].some(m=>adPath(m[1]));
@@ -179,6 +190,57 @@
         allLive:segments.every(s=>s.live), live:segments.at(-1).live,
         mapped: /^#EXT-X-MAP:/m.test(text)
       };
+    }
+
+    // Use only playlist tags for explicit roll types. Three ad segments
+    // without a roll marker are suggestive, never proof of a preroll.
+    function windowStats(body,info) {
+      const seq=body.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m);
+      const liveSeq=body.match(/^#EXT-X-TWITCH-LIVE-SEQUENCE:(\d+)/m);
+      const tags=body.match(/^#EXT-X-(?:DATERANGE:.*(?:twitch-stitched-ad|stitched-ad-)|CUE-OUT\b).*$/gm)||[];
+      const pre=tags.some(s=>/\bPRE[-_ ]?ROLL\b/i.test(s));
+      const mid=tags.some(s=>/\bMID[-_ ]?ROLL\b/i.test(s));
+      const segments=info.segments;
+      return {seq:seq ? Number(seq[1]) : null,liveSeq:liveSeq ? Number(liveSeq[1]) : null,
+        roll:pre && mid ? 'mixed' : pre ? 'preroll' : mid ? 'midroll' :
+          segments.every(s=>s.ad) ? 'unmarkedAdOnly' : 'unknown',
+        stitched:info.marked,cueOut:tags.some(t=>t.startsWith('#EXT-X-CUE-OUT')),
+        dateRange:tags.some(t=>t.startsWith('#EXT-X-DATERANGE')),adHint:info.adHint,
+        historical:info.historical,discontinuities:(body.match(/^#EXT-X-DISCONTINUITY\r?$/gm)||[]).length,
+        windowMs:segments.reduce((n,s)=>n+s.ms,0),adMs:segments.reduce((n,s)=>n+(s.ad?s.ms:0),0),
+        durationsMs:segments.slice(-128).map(s=>s.ms),segmentCount:segments.length};
+    }
+
+    function compareWindow(stream,backup,choice,body,result,trace) {
+      if (!observing) {
+        backup.last={choice};
+        return;
+      }
+      const stats=windowStats(body,result);
+      Object.assign(trace,stats);
+      // Compare paths inside the worker only. Ads can append while the
+      // media sequence stays fixed, or rotate with identical counts.
+      const paths=result.segments.slice(-128).map(s=>key(new URL(s.uri,choice.url)));
+      const tail=paths.at(-1);
+      if (stream.freshTails && trace.ads) {
+        const previous=stream.freshTails.get(backup.source);
+        if (previous) trace.sameAsLastFresh=previous===tail;
+        if (trace.method==='fresh') stream.freshTails.set(backup.source,tail);
+        if (stream.primaryTail) trace.sameAsPrimary=stream.primaryTail===tail;
+      }
+      const last=backup.last;
+      if (last?.paths && last.choice===choice) {
+        trace.newSegments=paths.filter(path=>!last.paths.has(path)).length;
+        trace.elapsedSinceCheckMs=Date.now()-last.at;
+      }
+      trace.progress=!last?.paths ? 'first' : last.choice!==choice ? 'renditionChanged' :
+        last.ads && result.allLive && !result.dirty ? 'cleared' :
+        stats.seq!=null && last.seq!=null && stats.seq<last.seq ? 'rollback' :
+        stats.seq!=null && last.seq!=null && stats.seq>last.seq ? 'advanced' :
+        tail!==last.tail ? 'newTail' : trace.newSegments || trace.ads!==last.ads || trace.live!==last.live ||
+          stats.windowMs!==last.windowMs ? 'changed' : 'unchanged';
+      backup.last={choice,seq:stats.seq,tail,ads:trace.ads,live:trace.live,
+        paths:new Set(paths),at:Date.now(),windowMs:stats.windowMs};
     }
 
     function cleanHints(body, info) {
@@ -318,6 +380,7 @@
       trace.live=result.segments.filter(s=>s.live).length;
       trace.ads=result.segments.filter(s=>s.ad).length;
       trace.reason=result.reason;
+      compareWindow(stream,backup,choice,body,result,trace);
       // A speculative ad after a discontinuity is stripped by cleanHints.
       // Never use a mixed playlist, even when its newest segment is live.
       const deferred=result.allLive && !result.marked && result.adHint &&
@@ -343,10 +406,11 @@
         urls:result.segments.map(s=>new URL(s.uri,choice.url)) };
     }
 
-    async function attempt(stream, variant, candidate, cached, signal, timeout) {
+    async function attempt(stream, variant, candidate, cached, signal, timeout, method=cached ? 'active' : 'fresh') {
       const controller=new AbortController();
       const started=Date.now(), id=++attemptId, session=observation;
-      const trace={id,source:candidate[1],cached:!!cached,input:variant.height,
+      const trace={id,sessionId:cached?.id ?? id,ageMs:cached ? started-cached.created : 0,
+        round:stream.round || 0,peerAgeMs:cached?.peerAgeMs,method,source:candidate[1],cached:!!cached,input:variant.height,
         stage:cached ? 'media' : 'grant',timeout};
       report(stream,{...trace,outcome:'started'});
       const abort=()=>controller.abort();
@@ -354,13 +418,18 @@
       const timer=setTimeout(()=>{ trace.outcome='timeout'; abort(); },timeout);
       try {
         if (Date.now()<limitedUntil) { trace.outcome='limited'; return; }
-        const backup=cached || {candidate,source:candidate[1],
+        const backup=cached || {candidate,source:candidate[1],id,created:started,
           choices:await master(stream.channel,candidate,controller.signal,trace)};
         if (controller.signal.aborted) return;
+        backup.id ??= id;
         const result=await cleanMedia(backup,variant,stream,controller.signal,trace);
         if (controller.signal.aborted) return;
-        if (result) trace.outcome='clean';
-        return {backup,result};
+        if (result) {
+          trace.outcome='clean';
+          result.sessionId=backup.id;
+          result.method=method;
+        }
+        return {backup,result,outcome:trace.outcome};
       } catch (error) {
         if (error.status) trace.http=error.status;
         trace.outcome ||= error.status===429 ? 'rateLimit' : error.status ? 'http' :
@@ -374,10 +443,54 @@
       }
     }
 
+    // Compare one retained session with a fresh grant per retry round.
+    // Keep the first two ad-bearing sessions so each is sampled often
+    // enough to observe progression. Never reuse a playlist body.
+    function retryPlan(stream,variant) {
+      stream.round++;
+      const now=Date.now();
+      stream.retained=stream.retained.filter(b=>now-b.created<150000 && b.checks<9 &&
+        compatible(b.choices,variant)===b.last.choice);
+      const old=stream.retained[0];
+      const fresh=stream.order[stream.freshIndex%stream.order.length];
+      // A second player in the same worker may stop polling during a
+      // break. Only recheck its previously live, same-channel rendition.
+      if (stream.round%3===1) {
+        let peerReason='notInWorker';
+        for (const {stream:other,variant:choice} of variants.values()) {
+          if (other===stream || other.channel!==stream.channel) continue;
+          if (peerReason==='notInWorker') peerReason='notVerified';
+          if (other.lastClean?.choice!==choice) continue;
+          if (now-other.lastClean.at>90000) { peerReason='expired'; continue; }
+          if (choice.height>=variant.height) { peerReason='height'; continue; }
+          if (choice.codec!==variant.codec) { peerReason='codec'; continue; }
+          if (other.mapped!==stream.mapped) { peerReason='container'; continue; }
+          const candidate=['web','secondary'];
+          if (stream.peer?.choices[0]!==choice) {
+            stream.peer={candidate,source:'secondary',choices:[choice],created:other.lastClean.at};
+          }
+          const peer=stream.peer;
+          peer.peerAgeMs=now-other.lastClean.at;
+          return [{candidate,cached:peer,method:'secondary'},{candidate:fresh}];
+        }
+        report(stream,{outcome:'noEligiblePeer',peerReason,round:stream.round});
+      }
+      if (!old) return [{candidate:fresh},{candidate:stream.order[(stream.freshIndex+1)%stream.order.length]}];
+      stream.retained.push(stream.retained.shift());
+      old.checks++;
+      // Occasionally test the next smaller compatible rendition of the
+      // same master instead of requesting another grant.
+      const lower=compatible(old.choices.filter(c=>c.height<old.last.choice.height),variant);
+      const alternative=stream.round%4===0 && lower ?
+        {candidate:old.candidate,cached:{...old,choices:[lower]},method:'lower'} : {candidate:fresh};
+      return [{candidate:old.candidate,cached:old,method:'retained'},alternative];
+    }
+
     // Give the first profile a short head start. A rejection or a slow
     // response opens a second slot. Only a verified media playlist wins.
     function search(stream, variant, signal, limit, deadline) {
       return new Promise(resolve => {
+        const plan=stream.next>=candidates.length ? retryPlan(stream,variant) : null;
         const running = new Set();
         let finished = false, started = 0, slots = 1, best, grace;
         const cancel = () => finish();
@@ -391,15 +504,22 @@
           for (const controller of running) controller.abort();
           resolve(winner);
         }
-        async function probe(candidate) {
+        async function probe({candidate,cached,method='fresh'}) {
           const controller = new AbortController();
           running.add(controller);
           try {
-            const probeResult=await attempt(stream,variant,candidate,null,controller.signal,1600);
+            const probeResult=await attempt(stream,variant,candidate,cached,controller.signal,cached ? 1100 : 1600,method);
             if (finished || controller.signal.aborted) return;
             if (Date.now()<limitedUntil) { finish(best); return; }
+            if (method==='retained' && probeResult?.outcome!=='adEvidence')
+              stream.retained=stream.retained.filter(b=>b!==cached);
             if (!probeResult) return;
             const {backup,result}=probeResult, {choices}=backup;
+            if (method==='fresh' && probeResult.outcome==='adEvidence' && stream.retained.length<2 &&
+                !stream.retained.some(b=>b.source===backup.source)) {
+              backup.checks=0;
+              stream.retained.push(backup);
+            }
             // Every profile requests AVC. Once the server confirms AVC-only
             // output, stop repeating that negotiation for HEVC on this master.
             if (!finished && !controller.signal.aborted && !result &&
@@ -426,8 +546,11 @@
         function pump() {
           if (finished) return;
           while (!best && started < limit && running.size < slots) {
+            const job=plan ? plan[started] : {candidate:stream.order[stream.next]};
+            if (plan && !job.cached) stream.freshIndex++;
             started++;
-            probe(stream.order[stream.next++ % stream.order.length]);
+            stream.next++;
+            probe(job);
           }
           if (!running.size) finish(best);
         }
@@ -461,7 +584,9 @@
         stream.session=null;
         stream.delivered=false;
         stream.backup = winner.backup;
-        stream.preferred = winner.result.height === variant.height ? winner.backup.candidate : null;
+        stream.peer=null;
+        stream.retained=[];
+        stream.preferred = winner.backup.source!=='secondary' && winner.result.height === variant.height ? winner.backup.candidate : null;
         // A working session may turn dirty on the very next poll. Spend
         // the unused portion of this rotation immediately if that happens.
         stream.retryAt = 0;
@@ -526,12 +651,17 @@
       }
       if (!info.dirty || (info.allLive && info.adHint && !info.marked)) {
         stream.mapped = info.mapped;
+        if (info.allLive && !info.dirty && !info.weak) stream.lastClean={choice:variant,at:Date.now()};
         if (stream.active) clearSearch(stream);
         announce(entry, 'live');
         return align(stream, cleanHints(text, info), false);
       }
       if (!stream.active) {
         stream.active = true;
+        stream.retained=[];
+        stream.freshTails=new Map();
+        stream.freshIndex=0;
+        stream.round=0;
         // Retain only the profile name across breaks in this master.
         // Always request a fresh grant and verify the new media.
         stream.preferred ||= favorite;
@@ -541,6 +671,10 @@
         announce(entry, 'search', '', info.tailLive ? 0 : variant.height);
       }
       const controller = new AbortController();
+      if (observing) {
+        try { stream.primaryTail=key(new URL(info.segments.at(-1).uri,variant.url)); }
+        catch { stream.primaryTail=null; }
+      }
       const generation = stream.generation;
       const abort = () => { skipped(stream,'aborted'); controller.abort(); };
       requestSignal?.addEventListener('abort', abort, { once: true });
@@ -553,6 +687,11 @@
         if (replacement) {
           stream.session ||= {};
           track(stream,replacement.urls,true);
+          if (stream.state!=='swapped' || stream.chosenId!==replacement.sessionId) {
+            stream.chosenId=replacement.sessionId;
+            report(stream,{outcome:'selected',sessionId:replacement.sessionId,method:replacement.method,
+              source:replacement.source,height:replacement.height,round:stream.round});
+          }
           announce(entry, 'swapped', replacement.source, replacement.height);
           return align(stream, replacement.text, true);
         }
@@ -602,7 +741,7 @@
           stream.delivered=response.ok && response.status!==204;
           if (response.status===429) rateLimit(response);
           if (epoch===observation) report(stream,{outcome:'segment',http:response.status,
-            source:stream.backup?.source,waitMs:Math.max(0,limitedUntil-Date.now())});
+            sessionId:stream.backup?.id,source:stream.backup?.source,waitMs:Math.max(0,limitedUntil-Date.now())});
           // A playable playlist can still point to forbidden or expired media.
           if ([401,403,404,410,429].includes(response.status)) {
             stream.session=stream.backup=stream.preferred=null;
