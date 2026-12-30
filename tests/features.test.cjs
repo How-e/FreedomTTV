@@ -364,7 +364,7 @@ test('VOD off, a stale label clears only after verified delivery and playback be
   await page.waitForSelector('[data-fttv-covered]');
 });
 
-test('VOD off, the exported report links a fresh ad-only session to a clean recheck and segment', {timeout:25000},async t=>{
+test('VOD off, the exported report links a successful retry to the segment and active refresh', {timeout:25000},async t=>{
   const {ctx,page,popup,send}=await fixture(t);
   await popup.evaluate(()=>chrome.storage.local.set({vod:false}));
   await page.waitForSelector('html:not([data-fttv-vod])');
@@ -416,13 +416,14 @@ test('VOD off, the exported report links a fresh ad-only session to a clean rech
   assert.equal(report.finalVideo.vod,false);
   assert.equal(report.finalVideo.cleanDelivered,true);
   assert.equal(report.methods.main.fresh.adEvidence,6);
-  assert.equal(report.methods.main.retained.selected,1);
+  assert.equal(report.methods.main.fresh.selected,1);
   const winner=report.probes.find(e=>e.outcome==='selected');
   const chain=report.probes.filter(e=>e.sessionId===winner.sessionId);
-  assert.ok(chain.some(e=>e.roll==='preroll' && e.ads===3 && e.adMs===6000));
-  assert.ok(chain.some(e=>e.progress==='cleared' && e.ageMs>=6000 && e.method==='retained'));
+  assert.ok(report.probes.some(e=>e.roll==='preroll' && e.ads===3 && e.adMs===6000));
+  assert.ok(chain.some(e=>e.outcome==='clean' && e.method==='fresh' && e.round===1));
+  assert.ok(chain.some(e=>e.outcome==='clean' && e.method==='active'));
   assert.ok(chain.some(e=>e.outcome==='segment' && e.http===200));
   assert.doesNotMatch(JSON.stringify(report),/private|https:|\.ttvnw|example|Amazon/);
-  assert.equal(grants,6);
+  assert.equal(grants,7);
   assert.equal(recordings,0);
 });

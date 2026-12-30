@@ -13,7 +13,7 @@ const live = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:22\n#EXTINF:2.0,live\nhttps://video
 const ad = '#EXTM3U\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",ID="stitched-ad-12"\n#EXTINF:2.0,Amazon|17\nhttps://video.hls.ttvnw.net/17.ts\n';
 const clean = live.replace('22.ts', 'direct.ts');
 
-async function setup({ alt = clean, variant = stream(backup), primary = ad, original = stream(media), fail = false, waitForGrant, segmentStatus, extra } = {}) {
+async function setup({ alt = clean, variant = stream(backup), primary = ad, original = stream(media), fail = false, waitForGrant, segmentStatus } = {}) {
   const states = [], calls = [], events = [];
   let configure, observe, favorite, clock = 100000;
   class Bus {
@@ -36,10 +36,6 @@ async function setup({ alt = clean, variant = stream(backup), primary = ad, orig
     async fetch(input, init) {
       const url = String(input.url || input);
       calls.push({ url, init });
-      if (extra) {
-        const response=extra(url,init);
-        if (response) return response;
-      }
       if (segmentStatus && url.endsWith('/direct.ts')) return new Response('',{status:segmentStatus});
       if (url === master) return new Response(original);
       if (url.startsWith('https://gql.')) {
@@ -304,13 +300,12 @@ test('search the full rotation before VOD, then back off and retry only in pairs
   assert.equal(profiles().length, 6);
   h.advance(1);
   await h.poll();
-  assert.equal(profiles().length, 7);
-  assert.equal(h.calls.filter(c=>c.url===backup).length,8);
+  assert.equal(profiles().length, 8);
   h.set(live);
   await h.poll();
   h.set(ad);
   await h.poll();
-  assert.equal(profiles()[7], 'embed');
+  assert.equal(profiles()[8], 'embed');
 });
 
 test('a later clean profile wins the first poll, without triggering VOD', async () => {
@@ -645,13 +640,10 @@ test('a three-minute break rotates pairs, records each rejection and recovers on
   assert.equal(h.states.at(-1),'live');
   const probes=h.events.filter(e=>e.state==='probe');
   const started=probes.filter(e=>e.outcome==='started');
-  assert.equal(started.length,44);
-  assert.equal(new Set(started.filter(e=>e.method==='fresh').slice(6,12).map(e=>e.source)).size,6);
-  const rechecks=started.filter(e=>e.method==='retained');
-  assert.ok(rechecks.length>=15 && rechecks.every(e=>e.ageMs<150000));
-  assert.ok(probes.some(e=>e.progress==='unchanged' && e.sameAsLastFresh && e.sameAsPrimary));
-  for(const id of new Set(rechecks.map(e=>e.sessionId)))
-    assert.ok(rechecks.filter(e=>e.sessionId===id).length<=9);
+  assert.equal(started.length,24);
+  assert.ok(started.every(e=>e.method==='fresh' && e.id===e.sessionId));
+  assert.ok(probes.some(e=>e.progress==='first' && e.sameAsLastFresh && e.sameAsPrimary));
+  assert.equal(new Set(started.slice(6,12).map(e=>e.source)).size,6);
   for(const e of started){
     assert.ok(probes.some(p=>p.id===e.id && p.outcome==='adEvidence' && p.ads===1 && p.stage==='validation'));
   }
@@ -721,37 +713,7 @@ const openingAds=(n,seq=0,roll='PREROLL')=>'#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:'+seq
   '\n#EXT-X-TWITCH-LIVE-SEQUENCE:450\n#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",X-ROLL="'+roll+'"\n'+
   Array.from({length:n},(_,i)=>'#EXTINF:1.75,Amazon|private\nsecret'+i+'.ts?sig=private\n').join('');
 
-test('a retained preroll advances at fixed sequence and clears while fresh grants stay ad-only',async()=>{
-  let grants=0,reads=0;
-  const h=await setup({primary:openingAds(7,80,'MIDROLL'),
-    waitForGrant:()=>Response.json({data:{streamPlaybackAccessToken:{value:String(++grants),signature:'private'}}}),
-    variant:id=>stream(backup+'?session='+id),
-    extra:url=>{
-      if(url===backup+'?session=1') return new Response([openingAds(3),openingAds(5),clean][reads++]);
-      if(url.startsWith(backup+'?')) return new Response(openingAds(3));
-    }});
-  h.observe(true);
-  for(let i=0;i<3;i++){
-    assert.equal(await h.poll(),openingAds(7,80,'MIDROLL'));
-    h.advance(6000);
-  }
-  assert.equal(await h.poll(),clean);
-  const history=h.events.filter(e=>e.sessionId===1 && e.stage==='validation');
-  assert.deepEqual(history.map(e=>e.progress),['first','newTail','cleared']);
-  assert.deepEqual(history.map(e=>e.ageMs),[0,6000,18000]);
-  assert.deepEqual(history.map(e=>e.ads),[3,5,0]);
-  assert.equal(history[1].newSegments,2);
-  assert.equal(history[2].elapsedSinceCheckMs,12000);
-  assert.deepEqual(Array.from(history[0].durationsMs),[1750,1750,1750]);
-  assert.deepEqual([history[0].roll,history[0].seq,history[0].liveSeq,history[0].adMs],['preroll',0,450,5250]);
-  assert.ok(h.events.some(e=>e.state==='measurement' && e.roll==='midroll'));
-  assert.ok(h.events.some(e=>e.outcome==='selected' && e.sessionId===1 && e.method==='retained'));
-  assert.equal(grants,8);
-  assert.equal(h.states.at(-1),'swapped');
-  assert.doesNotMatch(JSON.stringify(h.events),/secret|private|Amazon|https:/);
-});
-
-test('no preroll inference from unmarked titles and no reuse past expiry or a clean primary',async()=>{
+test('unmarked titles stay unclassified and rejected sessions are discarded',async()=>{
   const bare=openingAds(3).replace(/^#EXT-X-DATERANGE:.*\n/m,'');
   const h=await setup({alt:bare});
   h.observe(true);
@@ -763,70 +725,41 @@ test('no preroll inference from unmarked titles and no reuse past expiry or a cl
   h.set(ad);
   await h.poll();
   assert.ok(h.events.some(e=>e.roll==='unmarkedAdOnly' && e.ads===3));
-  assert.equal(h.events.filter(e=>e.method==='retained').length,0);
+  assert.ok(h.events.filter(e=>e.outcome==='started').every(e=>!e.cached));
   assert.equal(h.events.filter(e=>e.outcome==='started').length,14);
 });
 
-test('a previously live lower feed is revalidated, with no access to another channel or stale media',async()=>{
-  for(const mode of ['clean','dirty','other','stale']){
-    const peer='https://edge.playlist.ttvnw.net/preview.m3u8';
-    const peerMaster=master.replace('example',mode==='other'?'another':'example').replace('private','second');
-    let checks=0;
-    const h=await setup({primary:live,alt:ad,extra:(url,init)=>{
-      if(url===peerMaster)return new Response(stream(peer,360));
-      if(url===peer){
-        if(init) checks++;
-        return new Response(init && mode==='dirty'?ad:clean);
-      }
-    }});
-    h.observe(true);
-    await h.poll();
-    await h.worker.fetch(peerMaster);
-    await h.worker.fetch(peer);
-    h.set(ad);
-    await h.poll();
-    h.advance(mode==='stale'?91000:6000);
-    assert.equal(await h.poll(),mode==='clean'?clean:ad,mode);
-    assert.equal(checks,['clean','dirty'].includes(mode)?1:0);
-    if(mode==='stale')assert.ok(h.events.some(e=>e.peerReason==='expired'));
-    assert.equal(h.events.some(e=>e.method==='secondary' && e.outcome==='selected'),mode==='clean');
-  }
-});
-
-test('a lower compatible rendition can win without using a new token or fetching ad segments',async()=>{
-  const lower='https://alt.playlist.ttvnw.net/low.m3u8';
-  const h=await setup({alt:ad,variant:stream(backup)+'\n'+stream(lower,360).split('\n').slice(1).join('\n'),
-    extra:url=>url===lower?new Response(clean):undefined});
-  h.observe(true);
-  for(const delay of [6000,6000,6000,10000]){
-    assert.equal(await h.poll(),ad);
-    h.advance(delay);
-  }
-  const requests=h.calls.filter(c=>c.url.includes('gql.')).length;
-  assert.equal(await h.poll(),clean);
-  assert.equal(h.calls.filter(c=>c.url.includes('gql.')).length,requests);
-  assert.ok(h.events.some(e=>e.outcome==='selected' && e.method==='lower' && e.height===360));
-  assert.ok(!h.calls.some(c=>c.url.includes('.ts')));
-});
-
-test('retained rechecks work without diagnostics and a 429 pauses both methods',async()=>{
-  let code=200;
-  const h=await setup({alt:ad,extra:url=>url===backup && code===429 ?
-    new Response('',{status:429,headers:{'Retry-After':'35'}}) : undefined});
-  await h.poll();
+test('retry one pair promptly then wait twenty seconds, even with diagnostics off',async()=>{
+  const h=await setup({alt:ad});
   const grants=()=>h.calls.filter(c=>c.url.includes('gql.')).length;
-  assert.equal(grants(),6);
-  code=429;
+  await h.poll();
   h.advance(6000);
-  assert.equal(await h.poll(),ad);
-  const count=h.calls.length;
-  h.advance(34999);
-  assert.equal(await h.poll(),ad);
-  assert.equal(h.calls.length,count+1);
-  assert.equal(grants(),6);
-  code=200;
+  await h.poll();
+  assert.equal(grants(),8);
+  h.advance(19999);
+  await h.poll();
+  assert.equal(grants(),8);
   h.advance(1);
-  assert.equal(await h.poll(),ad);
-  assert.equal(grants(),7);
+  await h.poll();
+  assert.equal(grants(),10);
+  assert.equal(h.calls.filter(c=>c.url===backup).length,10);
   assert.ok(!h.states.includes('probe'));
+});
+
+test('monitor an active backup until an explicit midroll forces a new profile',async()=>{
+  let polls=0;
+  const h=await setup({alt:()=>++polls===2 ? openingAds(3,23,'MIDROLL') : clean});
+  h.observe(true);
+  await h.poll();
+  h.advance(2000);
+  await h.poll();
+  const result=h.events.find(e=>e.method==='active' && e.outcome==='adEvidence');
+  assert.equal(result.sessionId,1);
+  assert.equal(result.roll,'midroll');
+  assert.equal(result.progress,'advanced');
+  assert.equal(result.adMs,5250);
+  assert.equal(result.elapsedSinceCheckMs,2000);
+  assert.equal(result.newSegments,3);
+  assert.equal(h.events.at(-1).source,'frontpage');
+  assert.doesNotMatch(JSON.stringify(h.events),/secret|private|Amazon|https:/);
 });

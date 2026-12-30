@@ -21,13 +21,13 @@ function midrollTest(channel, adVisible,
       'signed-in controls visible' : 'unknown';
   };
   const feeds=new Map();
-  const profiles=['secondary','embed','site','frontpage','autoplay','channel_home_live','picture-by-picture'];
+  const profiles=['embed','site','frontpage','autoplay','channel_home_live','picture-by-picture'];
   const reasons=['title','path','corroborated','marker','prefetch','weak'];
   const outcomes=['started','clean','noGrant','emptyMaster','protected','height','codec','invalidMedia',
     'adEvidence','weak','unclassified','container','unsupported','untrusted','timeout','cancelled',
     'network','http','invalidResponse','rateLimit','limited','historical','cooldown','exhausted',
-    'codecCooldown','segment','deadline','shared','aborted','invalidPrimary','segmentError','internal','primaryHttp','noEligiblePeer','selected'];
-  const methods=['fresh','retained','secondary','lower','active'];
+    'codecCooldown','segment','deadline','shared','aborted','invalidPrimary','segmentError','internal','primaryHttp','selected'];
+  const methods=['fresh','active'];
   const progress=['first','cleared','unchanged','advanced','rollback','newTail','changed','renditionChanged'];
   function windowFields(d) {
     const sequence=value=>Number.isSafeInteger(value) && value>=0 ? value : null;
@@ -69,11 +69,9 @@ function midrollTest(channel, adVisible,
       for (const flag of ['sameAsLastFresh','sameAsPrimary']) {
         if (typeof d[flag]==='boolean') item[flag]=d[flag];
       }
-      for (const field of ['elapsedSinceCheckMs','newSegments','peerAgeMs']) {
+      for (const field of ['elapsedSinceCheckMs','newSegments']) {
         if (d[field]!=null) item[field]=bounded(d[field],1e9);
       }
-      if (['notInWorker','notVerified','expired','height','codec','container'].includes(d.peerReason))
-        item.peerReason=d.peerReason;
       Object.assign(item,{method,sessionId:bounded(d.sessionId,1e9),ageMs:bounded(d.ageMs,1e9),
         round:bounded(d.round),progress:progress.includes(d.progress) ? d.progress : '',
         id:bounded(d.id,1e9),outcome:d.outcome,cached:d.cached===true,
