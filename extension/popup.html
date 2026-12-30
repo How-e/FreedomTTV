@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FreedomTTV</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="settings.js"></script>
+  <script defer src="popup.js"></script>
+  <script defer src="update-settings.js"></script>
+</head>
+<body>
+  <div class="popup">
+    <header>
+      <img src="icons/128.png" width="36" height="36" alt="">
+      <h1>Freedom<span>TTV</span></h1>
+      <small id="version"></small>
+      <a id="release" target="_blank" rel="noreferrer" hidden></a>
+    </header>
+    <main>
+      <section id="protection">
+        <label class="hero">
+          <strong>Live ad blocking</strong>
+          <input type="checkbox" role="switch" id="block">
+        </label>
+        <div class="reading"><div id="status" role="status">Checking player…</div><time id="timer" title="Elapsed break time" hidden></time></div>
+        <div id="quality" hidden>
+          <span>Requested<b id="requested"></b></span>
+          <span>Selected<b id="selected"></b></span>
+          <span>Decoded<b id="decoded"></b></span>
+        </div>
+        <div class="reading" id="health" hidden><span id="media"></span><button id="recover" hidden></button></div>
+        <div class="stat" title="Lifetime swaps, masked breaks and hidden placements, including earlier uncategorized activity. One break may contain several commercials."><span>Protection activity</span><strong id="blockedCount">0</strong></div>
+        <div class="chart">
+          <div id="bar" tabindex="0" role="img" aria-label="Lifetime interventions by type" aria-describedby="breakdown">
+            <span class="swaps" hidden></span>
+            <span class="masks" hidden></span>
+            <span class="displays" hidden></span>
+          </div>
+          <div id="breakdown" role="tooltip">
+            <span class="swaps">Swaps: <b>0</b></span>
+            <span class="masks">Masked breaks: <b>0</b></span>
+            <span class="displays">Display: <b>0</b></span>
+          </div>
+        </div>
+      </section>
+      <section id="channelControls" hidden>
+        <label id="allowRow" hidden><span>Allow ads on <b id="channelName"></b></span><input type="checkbox" role="switch" id="allow"></label>
+        <div class="actions">
+          <button id="pauseHere" hidden>Pause in this tab</button>
+          <button id="manage" aria-expanded="false" aria-controls="exceptions" hidden>Allowed channels</button>
+        </div>
+        <div id="exceptions" hidden>
+          <div id="channelList"></div>
+          <button id="clearAll">Clear all exceptions</button>
+        </div>
+        <small id="feedback" role="status" hidden></small>
+      </section>
+      <label>Live VOD fallback<input id="vod" type="checkbox" role="switch"></label>
+      <label>Hide and mute remaining ads<input id="cover" type="checkbox" role="switch"></label>
+      <label>Hide display ads<input id="displayAds" type="checkbox" role="switch"></label>
+      <details>
+        <summary>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M9 9v12"/></svg>
+          Twitch layout
+          <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <label>Hide stream extensions<input id="overlays" type="checkbox" role="switch"></label>
+        <label>Hide channel sidebar<input id="sidebar" type="checkbox" role="switch"></label>
+        <label>Hide chat<input id="chat" type="checkbox" role="switch"></label>
+        <label title="Hide the rotating preview at the top of twitch.tv">Hide featured streams on Home<input id="carousel" type="checkbox" role="switch"></label>
+      </details>
+    </main>
+    <footer>
+      <span>Direct playback · No proxy</span>
+      <button id="diagnostics" aria-controls="tools" aria-expanded="false" aria-label="Settings and diagnostics" title="Settings and diagnostics">
+        Settings
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m9.5 2-.6 2.6-2.1 1.2-2.6-.7-2.4 4.2L3.7 11v2l-1.9 1.7 2.4 4.2 2.6-.7 2.1 1.2.6 2.6h5l.6-2.6 2.1-1.2 2.6.7 2.4-4.2-1.9-1.7v-2l1.9-1.7-2.4-4.2-2.6.7-2.1-1.2-.6-2.6Z"/>
+          <circle cx="12" cy="12" r="3.5"/>
+        </svg>
+      </button>
+    </footer>
+    <section id="tools" aria-label="Settings and diagnostics" hidden>
+      <label>Check daily for updates<input id="checkDaily" type="checkbox" role="switch" disabled></label>
+      <div class="reading">
+        <small id="releaseStatus" role="status"></small>
+        <button id="checkNow">Check now</button>
+      </div>
+      <h2>Playback diagnostics</h2>
+      <label>Show elapsed break time<input id="showTimer" type="checkbox" role="switch"></label>
+      <small id="testHint">Open a Twitch channel to run a midroll test.</small>
+      <div id="test" hidden>
+        <button id="toggleTest">Start midroll test</button>
+        <button id="saveTest" hidden>Save report</button>
+        <small id="testState" hidden></small>
+        <small id="timeReport" hidden></small>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

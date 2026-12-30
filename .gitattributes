@@ -1,0 +1,6 @@
+* text=auto eol=lf
+extension/vendor/* -text
+extension/vendor/Apache-2.0.txt text eol=lf
+*.png binary
+*.webp binary
+tests/fixtures/*.mp4 binary

@@ -1,0 +1,128 @@
+/* Keep the native video and controls mounted during an unreplaceable break. */
+.fttv-recording {
+  position: absolute !important;
+  inset: 0 !important;
+  z-index: 2147483647 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+}
+[data-fttv-covered] > .fttv-recording[data-playing] {
+  opacity: 1 !important;
+  visibility: visible !important;
+  pointer-events: auto !important;
+}
+[data-fttv-covered] video { visibility: hidden !important; }
+[data-fttv-covered]::before, [data-fttv-covered] > .fttv-picture {
+  content: "";
+  position: absolute !important;
+  inset: 0 !important;
+  background: #000;
+  pointer-events: auto;
+  z-index: 2147483644;
+}
+[data-fttv-covered] > .fttv-picture { z-index: 2147483645; }
+/* Keep the video in layout for frame delivery and preview matching. */
+[data-fttv-preview-source] {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  margin-bottom: var(--fttv-preview-gap, 0px) !important;
+}
+[data-fttv-chat-fill] {
+  position: absolute !important;
+  inset: 0 !important;
+  margin: 0 !important;
+  padding-block-start: 0 !important;
+  height: auto !important;
+  max-height: none !important;
+  transform: none !important;
+  transition: none !important;
+}
+[data-fttv-chat-lift] {
+  margin-top: var(--fttv-header-gap) !important;
+  transition: none !important;
+}
+.fttv-preview-sound {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 2147483646;
+  border: 0;
+  border-radius: 6px;
+  background: #101116e6;
+  color: white;
+  padding: 7px 10px;
+  cursor: pointer;
+  font: 600 13px/1.4 system-ui, sans-serif;
+}
+.fttv-preview-sound:hover, .fttv-preview-sound:focus-visible { background: #343640; }
+[data-fttv-covered]:not(:hover) > .fttv-preview-sound:not(:focus-visible, [data-blocked]) {
+  opacity: 0;
+}
+[data-fttv-covered]::after {
+  content: "Ad break";
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #101116e6;
+  font: 600 13px/1.4 system-ui, sans-serif;
+  color: white;
+  pointer-events: none;
+  z-index: 2147483646;
+}
+[data-fttv-covered][data-fttv-picture="preview"]::after { content: "Ad break · Live preview"; }
+[data-fttv-covered][data-fttv-picture="still"]::after { content: "Ad break · Last live frame"; }
+[data-fttv-recover], [data-fttv-fit] {
+  transition: none !important;
+  animation: none !important;
+}
+[data-fttv-fit] {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
+  object-fit: contain !important;
+}
+video[data-fttv-ad],
+[data-fttv-displayads] :is(
+  [data-test-selector="sda-wrapper"], [data-a-target="stream-display-ad"],
+  [data-test-selector="stream-display-ad"], [data-a-target="ad-banner"],
+  [data-test-selector="ad-banner"], [data-a-target="video-ad-overlay"]
+),
+[data-fttv-overlays] :is(.extensions-dock__layout, .extensions-dock__dock,
+  .extensions-dock-card, .extensions-video-overlay-size-container, .extensions-notifications),
+[data-fttv-overlays] :is(.video-player, .channel-player, [data-a-target="video-player"]) :is(
+  .extension-view, .extension-overlay, .extension-dock, .extensions-dock,
+  .extensions-video-overlay,
+  .extensions-video-component, .extension-component, .extensions-panel,
+  [data-a-target="extensions-dock"], [data-test-selector="extension-overlay"],
+  [data-a-target="extension-overlay"], [data-a-target="player-extensions-button"],
+  iframe[src*=".ext-twitch.tv/"], iframe[src*="://ext-twitch.tv/"]
+),
+[data-fttv-sidebar] :is(.side-nav, .side-nav-section, [data-a-target="side-nav-bar"]),
+[data-fttv-chat] :is(.channel-root__right-column, .right-column, [data-a-target="right-column"]),
+[data-fttv-carousel] :is(.front-page-carousel, [data-a-target="front-page-carousel"], [data-test-selector="front-page-carousel"]) {
+  display: none !important;
+}
+[data-fttv-sidebar] .side-nav-container,
+[data-fttv-chat] :is(.right-column__toggle-visibility,.toggle-visibility__right-column) {
+  display: none !important;
+}
+[data-fttv-chat] .channel-root__player--with-chat {
+  width: 100% !important;
+  right: 0 !important;
+}
+/* Twitch caps the outer player to the available height. After widening,
+   the inner 16:9 box can otherwise put the toolbar below its clipped edge. */
+:is([data-fttv-sidebar], [data-fttv-chat]) .persistent-player > .tw-aspect {
+  max-height: inherit !important;
+}

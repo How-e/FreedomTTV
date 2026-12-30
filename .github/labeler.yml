@@ -1,0 +1,21 @@
+popup:
+  - changed-files:
+      - any-glob-to-any-file: ['extension/popup.*', 'extension/settings.js', 'extension/icons/**', 'extension/update-settings.js']
+playback:
+  - changed-files:
+      - any-glob-to-any-file: ['extension/{player,break-view,midroll,recording*,content,counter}.js', 'extension/vendor/**']
+layout:
+  - changed-files:
+      - any-glob-to-any-file: ['extension/site.css', 'extension/content.js']
+updates:
+  - changed-files:
+      - any-glob-to-any-file: ['tools/package.ps1', 'extension/update*.js', 'extension/manifest.json']
+tests:
+  - changed-files:
+      - any-glob-to-any-file: ['tests/**', 'tools/playback-probes.cjs']
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: ['**/*.md', 'assets/**']
+ci:
+  - changed-files:
+      - any-glob-to-any-file: ['.github/workflows/**', '.github/labeler.yml']
