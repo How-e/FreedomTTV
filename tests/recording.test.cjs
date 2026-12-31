@@ -115,7 +115,7 @@ test('packaged decoder and license match the pinned npm dependency', () => {
   }
 });
 
-function harness(fetch) {
+function harness(fetch,readBuffer) {
   let clock = now;
   class Loader {
     stats = {loading:{}};
@@ -126,12 +126,13 @@ function harness(fetch) {
     Date:class extends Date {static now(){return clock;}}, AbortController,performance,setTimeout,clearTimeout,
     Hls:{DefaultConfig:{loader:Loader}}});
   let end;
-  const RecordingLoader = api.loaderFor({url:new URL(cdn),start},()=>end('stopped'));
+  const info={url:new URL(cdn),start};
+  const RecordingLoader = api.loaderFor(info,()=>end('stopped'),readBuffer);
   const read = (url=cdn,responseType='')=>new Promise(resolve=>{
     end=resolve;
     new RecordingLoader().load({url,responseType},{},{onSuccess:r=>resolve(r.data)});
   });
-  return {RecordingLoader,read,advance:ms=>clock+=ms};
+  return {RecordingLoader,read,prime:signal=>api.prime(info,signal),advance:ms=>clock+=ms};
 }
 
 test('unchanged recording windows expire and a shrinking sequence fails closed', async () => {
@@ -197,5 +198,27 @@ test('destroy and abort cancel pending recording requests without late callbacks
     await new Promise(resolve=>setImmediate(resolve));
     assert.ok(signal.aborted);
     assert.equal(success,false);
+  }
+});
+
+test('one rescue per late publication, only while active and low on buffer',async()=>{
+  for (const ahead of [1,10,null]) {
+    let requests=0;
+    const h=harness(async()=>{requests++;return new Response(body)},()=>ahead);
+    await h.read();
+    h.advance(6000);
+    await h.read();
+    await h.read();
+    assert.equal(requests,ahead===1?6:5);
+  }
+});
+
+test('an early playlist denial is not retried and primed media is validated',async()=>{
+  for(const [status,text] of [[403,''],[429,''],[200,body+'#EXT-X-ENDLIST']]){
+    let requests=0;
+    const h=harness(async()=>{requests++;return new Response(text,{status})});
+    h.prime(new AbortController().signal);
+    assert.equal(await h.read(),'stopped');
+    assert.equal(requests,1);
   }
 });

@@ -24,9 +24,9 @@
         </label>
         <div class="reading"><div id="status" role="status">Checking player…</div><time id="timer" title="Elapsed break time" hidden></time></div>
         <div id="quality" hidden>
-          <span>Requested<b id="requested"></b></span>
-          <span>Selected<b id="selected"></b></span>
-          <span>Decoded<b id="decoded"></b></span>
+          <span title="Video currently decoded by the visible player">On screen<b id="decoded"></b></span>
+          <span title="Playlist selected for playback">Selected<b id="selected"></b></span>
+          <span title="Original Twitch request, even while a recording is visible">Twitch source<b id="requested"></b></span>
         </div>
         <div class="reading" id="health" hidden><span id="media"></span><button id="recover" hidden></button></div>
         <div class="stat" title="Lifetime swaps, masked breaks and hidden placements, including earlier uncategorized activity. One break may contain several commercials."><span>Protection activity</span><strong id="blockedCount">0</strong></div>

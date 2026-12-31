@@ -42,7 +42,13 @@ You can use FreedomTTV without a Twitch account. In some signed-out Chrome sessi
 
 If this happens, try signing in to Twitch and refreshing the stream. This helped in a Chrome test, but signing in doesn’t guarantee a clean stream. FreedomTTV requests backups without sending your Twitch login credentials.
 
-To stay signed out, leave **Live VOD fallback** on. When a recording is available, it can keep the broadcast playing a little behind live.
+To stay signed out, leave **Live VOD fallback** on. When a recording is available, it can keep the broadcast playing a little behind live. If the browser blocks autoplay, click **Start recording** on the player to play the delayed stream. This does not save video to disk.
+
+## Playback during a break
+
+**On screen** shows the resolution decoded by the visible player. **Selected** shows the playlist quality and **Twitch source** shows the original request. A 1440p HEVC stream can temporarily play a delayed 1080p AVC recording or a lower-resolution live preview. The original quality can return once the break ends.
+
+When several backup profiles return ads or a compatible HEVC stream is unavailable, FreedomTTV can prepare the current recording and its playlist while the live player continues. Recording video downloads wait until fallback is needed. If the preview pauses briefly, the last verified frame can stay visible with sound muted.
 
 ## Other ad blockers
 
@@ -66,11 +72,11 @@ Open **Settings and diagnostics** on the channel and click **Start midroll test*
 
 `methods.main` and `methods.secondary` summarize each player’s results. A `fresh` check requests a new playback grant. An `active` check refreshes a backup that already passed validation. Match `feed` and `sessionId` to follow that backup through selection, segment requests and subsequent checks.
 
-FreedomTTV tries up to six profiles. If none works, it retries a pair after six seconds, then checks up to two profiles every 20 seconds while the break continues. Rate limits can extend the wait. A successful backup at a lower resolution can still play. Rejected sessions are discarded.
+FreedomTTV tries up to six profiles. If none works, it retries a pair after six seconds, then checks up to two profiles every 20 seconds while the break continues. If all six profiles and the early retry repeatedly return stitched ads, later checks rotate one profile at a time. Rate limits can extend the wait. A successful backup at a lower resolution can still play. Rejected sessions are discarded.
 
 Use `roll` to compare explicit preroll and midroll tags. `unmarkedAdOnly` means the roll type is unknown. `seq` and `liveSeq` are the media and Twitch live sequence numbers. `adMs` totals the durations of identified ads in that playlist window. Consecutive windows overlap, so adding these values overstates the break length. `durationsMs` and `newSegments` cover the last 128 segments at most. `sameAsPrimary` and `sameAsLastFresh` compare the final segment path and host, ignoring query parameters. Two matching paths can still deliver different content.
 
-A clean response can lose to a better resolution. Follow `selected`, then `segment` and the visible playback samples to check whether a replacement actually played.
+A clean response can lose to a better resolution. Compare `selected`, any `segment` responses and the visible playback samples. A successful prefetch can also count as delivery once the same stream and quality list the segment as live media.
 
 ## Updates
 

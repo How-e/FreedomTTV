@@ -208,10 +208,12 @@ async function updateStatus() {
       playing:'Sound on', muted:'Muted', starting:'Starting audio', blocked:'Enable sound in player'
     }[info?.sound] || 'No audio available'),
     still: 'Ad break · Holding last live frame · Muted',
-    vod: 'Recording · ' + info?.height + 'p · Delayed playback',
+    vod: info?.decoded ? 'Recording · ' + info.decoded + 'p · Delayed playback' : 'Recording · Waiting for video',
     loading: 'Ad break · Checking current recording…',
     unavailable: document.getElementById('cover').checked ? 'No recording available · Ad hidden' : 'No recording available · Original feed',
-    swapped: 'Ad break · Direct backup at ' + info?.height + 'p',
+    swapped: info?.decoded && info.decoded!==info.height ?
+      'Switching to '+info.height+'p backup · Showing '+info.decoded+'p' :
+      'Ad break · Direct backup at ' + info?.height + 'p',
     covered: document.getElementById('cover').checked ? 'Ad break · Video hidden and muted' : 'Ad break · No clean backup yet',
     search: 'Ad break · Checking direct backups…',
     ready: 'Player detected · Waiting for live video',

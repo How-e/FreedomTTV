@@ -299,6 +299,9 @@ test('1440p midroll and parallel 360p preview with VOD off, including the late s
     await page.evaluate(()=>{side.pause();});
     await picture('still');
     assert.equal((await send('test-save')).finalVideo.previewLoss.reason,'paused');
+    // The most recent verified preview replaces the older pre-break still briefly.
+    assert.deepEqual(await pixel(page),[0,1,1]);
+    await page.waitForTimeout(4100);
     assert.deepEqual(await pixel(page),[0,0,1]);
     assert.deepEqual(await pixel(page,1100,150),[0,1,1]);
     assert.equal((await page.locator('#chat').boundingBox()).y,240);

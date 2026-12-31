@@ -322,7 +322,7 @@ test('jump to live requires a sustained stall and an explicit click on a seekabl
   await page.waitForFunction(()=>video.currentTime>=34);
 });
 
-test('VOD off, a stale label clears only after verified delivery and playback beyond the old buffer',async t=>{
+async function bufferedPlayer(t){
   const {page,popup,send}=await fixture(t);
   await popup.evaluate(()=>chrome.storage.local.set({vod:false}));
   await page.waitForSelector('html:not([data-fttv-vod])');
@@ -342,6 +342,11 @@ test('VOD off, a stale label clears only after verified delivery and playback be
     emit('live');
     window.swap=delivered=>emit('swapped',{height:video.videoHeight,inputHeight:video.videoHeight,source:'site',delivered});
   },bytes);
+  return {page,popup,send};
+}
+
+test('VOD off, a stale label clears only after verified delivery and playback beyond the old buffer',async t=>{
+  const {page,popup,send}=await bufferedPlayer(t);
   await send('test-start');
   await page.evaluate(()=>{
     const label=document.createElement('div');
@@ -426,4 +431,58 @@ test('VOD off, the exported report links a successful retry to the segment and a
   assert.doesNotMatch(JSON.stringify(report),/private|https:|\.ttvnw|example|Amazon/);
   assert.equal(grants,7);
   assert.equal(recordings,0);
+});
+
+test('native return needs a static label, fresh delivery and progress past the old buffer',async t=>{
+  const {page}=await bufferedPlayer(t);
+  const covered=page.locator('[data-fttv-covered]');
+  await page.evaluate(async()=>{
+    const label=document.createElement('div');
+    label.dataset.aTarget='video-ad-label';
+    label.textContent='Ad';
+    document.querySelector('.video-player').append(label);
+    const height=video.videoHeight;
+    emit('covered',{height,inputHeight:height});
+    window.livePoll=(polls,segments)=>emit('live',{height,inputHeight:height,proofId:1,
+      cleanPolls:polls,cleanAdvances:polls-1,cleanResponses:segments,recentNative:true});
+    livePoll(1,0);
+    await append(2);
+    livePoll(3,1);
+  });
+  await covered.waitFor();
+  await page.waitForFunction(()=>video.currentTime>7.25,null,{timeout:8000});
+  assert.equal(await covered.count(),1);
+  await page.evaluate(()=>livePoll(4,2));
+  await covered.waitFor({state:'detached',timeout:2500});
+  await page.evaluate(()=>{document.querySelector('[data-a-target="video-ad-label"]').textContent='Next ad';});
+  await covered.waitFor();
+});
+
+test('a swap becoming covered changes the category once across a retained route',async t=>{
+  const {page,popup}=await fixture(t);
+  await popup.locator('#vod').uncheck();
+  await page.waitForSelector('html:not([data-fttv-vod])');
+  await page.evaluate(async()=>{
+    await makeStream();
+    emit('swapped',{source:'embed'});
+    const label=document.createElement('div');
+    label.dataset.aTarget='video-ad-label';
+    label.textContent='Ad';
+    document.querySelector('.video-player').append(label);
+    emit('covered');
+    emit('covered');
+    history.pushState(null,'','/another');
+  });
+  await popup.waitForFunction(async()=>(await chrome.storage.local.get('masks')).masks===1);
+  await page.evaluate(()=>document.querySelector('[data-a-target="video-ad-label"]').remove());
+  await page.waitForSelector('[data-fttv-covered]',{state:'detached'});
+  await page.evaluate(()=>{
+    const label=document.createElement('div');
+    label.dataset.aTarget='video-ad-label';
+    label.textContent='New ad';
+    document.querySelector('.video-player').append(label);
+  });
+  await popup.waitForFunction(async()=>(await chrome.storage.local.get('masks')).masks>=2);
+  const counts=await popup.evaluate(()=>chrome.storage.local.get(['adsBlocked','swaps','masks']));
+  assert.deepEqual(counts,{adsBlocked:2,masks:2,swaps:0});
 });

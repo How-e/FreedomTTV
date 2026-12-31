@@ -11,10 +11,11 @@
   const countedAds = new WeakSet();
   let status = { state: 'waiting' };
   let expiry, scheduled, recording, breakAudio, hydrated = false, suspended = false;
-  let lastAudible, audioControl;
+  let lastAudible, audioControl, restoreWatch;
   let nextLookup = 0, lastLookupChannel;
   let preparation, releaseTimer, cleanSince, nextPreparation = 0;
   let path = location.pathname + location.search;
+  let countedAction='',breakKey='';
   let lastChannel, breakCounted = false, awaitingResume = false;
   let primaryFeed, feedOwner, view, refreshBreak, breakStarted, repairUntil = 0;
   const otherFeeds = new Map();
@@ -56,10 +57,78 @@
     return true;
   }
 
+  // Only the exact, static label already present during a break can be
+  // retired. All comparisons stay local. No label text leaves the page.
+  let labelWatch,nativeGuard,releasedProof,priorLabel;
+  function inspectLabel(player,label,native){
+    if(!label){
+      labelWatch=null;nativeGuard=null;return;
+    }
+    const nodes=[...player.querySelectorAll(adSelector)];
+    const text=nodes.map(el=>el.textContent?.slice(0,96)).join('|');
+    const now=performance.now();
+    const replaced=!labelWatch||nodes.length!==labelWatch.nodes.length||nodes.some((n,i)=>n!==labelWatch.nodes[i]);
+    if(replaced||labelWatch.text!==text){
+      labelWatch={nodes,text,at:now,
+        video:labelWatch?.video,breakFeed:!replaced&&!nativeGuard?.released?labelWatch?.breakFeed:null};
+      nativeGuard=null;
+    }
+    if(status.state==='covered'||status.state==='swapped'){
+      labelWatch.breakFeed=primaryFeed?.id;
+      labelWatch.video=native;
+    }
+  }
+  function releaseProof(){
+    const feed=primaryFeed?.id,proofId=status.proofId;
+    if(!feed||!proofId||releasedProof?.feed===feed&&releasedProof.proofId===proofId)return;
+    releasedProof={feed,proofId};
+    window.dispatchEvent(new CustomEvent('fttv-release-proof',{detail:releasedProof}));
+  }
+  function nativeConfirmed(player,v,label){
+
+    if(!label||status.state!=='live'||!status.proofId||!v){
+      nativeGuard=null;
+      if(!label)releaseProof();
+      return false;
+    }
+    const now=performance.now();
+    if (!primaryFeed || v !== labelWatch?.video || primaryFeed.id !== labelWatch.breakFeed ||
+        !settings.block || !settings.cover) {
+      nativeGuard = null;
+      return false;
+    }
+    if(nativeGuard?.id!==status.proofId||nativeGuard.video!==v||nativeGuard.label!==labelWatch)nativeGuard=null;
+    if (nativeGuard?.released) return true;
+    if(status.sealed||now-primaryFeed.at>8500){nativeGuard=null;return false}
+    if(document.hidden||!v.isConnected||v.paused||v.seeking||v.error||v.ended||v.readyState<3||
+        !v.buffered.length||v.videoHeight!==status.input||v.hasAttribute('data-fttv-ad')){
+      nativeGuard=null;return false;
+    }
+    const time=v.currentTime,q=v.getVideoPlaybackQuality(),frames=q.totalVideoFrames-q.droppedVideoFrames;
+    let edge;
+    for(let i=0;i<v.buffered.length;i++)if(v.buffered.start(i)<=time&&v.buffered.end(i)>=time)edge=v.buffered.end(i);
+    if(!Number.isFinite(edge)||edge-time<0.5){nativeGuard=null;return false}
+    if(!nativeGuard||time<nativeGuard.lastTime||frames<nativeGuard.lastFrames){
+      nativeGuard={id:status.proofId,video:v,label:labelWatch,edge,clock:time,frames,at:now,polls:status.cleanPolls};
+    }
+    const g=nativeGuard;
+    g.lastTime=time;g.lastFrames=frames;
+    if(!(status.cleanPolls>=3&&status.cleanPolls>g.polls&&status.cleanAdvances>=2))return false;
+    if(!(status.cleanResponses>=2&&status.recentNative))return false;
+    if(now-labelWatch.at<5000||now-g.at<3000)return false;
+    if(time<Math.max(g.edge+0.25,g.clock+2)||frames-g.frames<20)return false;
+    if(feedOwner?.deref()!==player||competingVideo(player,v,true)||!playerRendered(player)||!playerInView(player))return false;
+    g.released=true;
+    releaseProof();
+    return true;
+  }
+
   function resetPlayback() {
+    nativeGuard=labelWatch=releasedProof=null;
     handoff=null;
     maskReason='';
-    lastAudible = audioControl = null;
+    lastAudible = audioControl = restoreWatch = null;
+    cancelPreparation();
     clearTimeout(expiry);
     clearTimeout(refreshBreak);
     primaryFeed = feedOwner = null;
@@ -80,10 +149,15 @@
 
   // A retained player can have a video even after its entire root was
   // retired. Keep chat previews distinct even when we hide their slot.
-  function competingVideo(player, main) {
+  function competingVideo(player, main, verifying=false) {
     for (const v of document.querySelectorAll('video')) {
       if (v === main || v.closest(displayAdSelector)) continue;
-      if (v === document.pictureInPictureElement || v.closest(previewArea)) return true;
+      if(v===document.pictureInPictureElement)return true;
+      // A lower-resolution chat preview cannot be the decoder being verified.
+      if(v.closest(previewArea)){
+        if(verifying&&v.videoHeight>0&&v.videoHeight<main.videoHeight)continue;
+        return true;
+      }
       const root = v.closest(playerSelector);
       if (!root) continue;
       if (root === player) return true;
@@ -121,6 +195,11 @@
       }
     }
     if (changed) {
+      if(primaryFeed && detail.replaces===primaryFeed.id && labelWatch?.breakFeed===primaryFeed.id &&
+          feedOwner?.deref()===player && labelWatch.video===mainVideo(player)){
+        labelWatch.breakFeed=current.id;
+        nativeGuard=null;
+      }
       if (primaryFeed) rememberOther(primaryFeed);
       feedOwner = player ? new WeakRef(player) : null;
     }
@@ -197,7 +276,10 @@
   const visibilityObserver = new MutationObserver(schedule);
   function watchControls(player) {
     for (const label of player.querySelectorAll(adSelector)) {
-      for (let el=label; el; el=el.parentElement) {
+      // A changed countdown must immediately revoke an ignored static label.
+      if(nativeGuard?.released)visibilityObserver.observe(label,{subtree:true,characterData:true,childList:true,
+        attributes:true,attributeFilter:['style','class','hidden','data-a-target']});
+      for (let el=nativeGuard?.released?label.parentElement:label; el; el=el.parentElement) {
         visibilityObserver.observe(el,{attributes:true,attributeFilter:['style','class','hidden','data-a-target']});
         if (el===player) break;
       }
@@ -206,7 +288,7 @@
 
   // A playlist can be clean while IVS is still decoding an ad. Preserve the
   // working player until the countdown clears AND native video has advanced.
-  function keepRecording(native, player) {
+  function keepRecording(native, player, label) {
     clearTimeout(releaseTimer);
     if (!recording || recording.native !== native || recording.player !== player ||
         recording.channel !== channel() || !settings.block || !settings.vod ||
@@ -218,7 +300,7 @@
       cleanSince = null;
       return true;
     }
-    const countdown = adVisible(player);
+    const countdown = !nativeGuard?.released && maskReason!=='confirmedSwap' && label;
     if (recording.state !== 'vod' && !(countdown && recording.state === 'loading')) return false;
     const now = performance.now();
     if (countdown || recording.userPaused || native.readyState < 3 || native.seeking || native.paused || native.ended) {
@@ -230,13 +312,38 @@
         return false;
       }
     }
-    releaseTimer = setTimeout(render, 200);
+    // The cover already checks the countdown twice per second. Poll
+    // faster only during the short, advancing handoff to the live decoder.
+    if (cleanSince) releaseTimer = setTimeout(render, 200);
     return true;
+  }
+
+  function prepareLookup(native,height,reason,delay,prime=false){
+    if(preparation||!native||!height||recording||!settings.vod||!settings.block||suspended||
+        Date.now()<nextPreparation||Date.now()<nextLookup&&channel()===lastLookupChannel)return;
+    const pending=preparation={channel:channel(),native,height,reason,controller:new AbortController()};
+    pending.timer=setTimeout(()=>{
+      if(preparation!==pending)return;
+      if(pending.channel!==channel()||!settings.block||!settings.vod||!native.isConnected)return cancelPreparation();
+      if(reason==='startup' && status.state==='swapped' && (handoff?.delivered||native.readyState>=3))
+        return cancelPreparation();
+      nextPreparation=Date.now()+15000;
+      pending.promise=recordings.resolve(pending.channel,height,pending.controller.signal).catch(()=>null).then(info=>{
+        if(!pending.controller.signal.aborted){
+          pending.ready=!!info;
+          if(info&&prime&&preparation===pending&&!document.hidden&&native.isConnected&&channel()===pending.channel)
+            recordings.prime(info,pending.controller.signal);
+        }
+        return info;
+      });
+    },delay);
+    pending.expire=setTimeout(()=>{if(preparation===pending)cancelPreparation()},6000);
   }
 
   function cancelPreparation() {
     if (!preparation) return;
     clearTimeout(preparation.timer);
+    clearTimeout(preparation.expire);
     preparation.controller.abort();
     preparation = null;
   }
@@ -259,11 +366,35 @@
     const player = mainPlayer();
     if (!player || (control && !player.contains(control)) || player.hasAttribute('data-fttv-covered')) return;
     lastAudible = null;
+    restoreWatch=null;
     audioControl = {native:mainVideo(player), at:performance.now()};
   }
-  for (const type of ['click','input','keydown']) document.addEventListener(type,audioGesture,true);
+  for (const type of ['pointerdown','click','input','keydown']) document.addEventListener(type,audioGesture,true);
+
+  // Correct at most one immediate return to pre-break volume after
+  // a slider edit. Never override a new gesture or unmute on a timer.
+  function restoreSound(native,a) {
+    const desired=a.volume, old=a.originalVolume;
+    const token=restoreWatch={};
+    native.volume=desired;
+    native.muted=!a.audible;
+    if(!a.used || !a.edited){restoreWatch=null;return}
+    setTimeout(()=>{
+      if(restoreWatch!==token)return;
+      restoreWatch=null;
+      if(suspended||breakAudio||!native.isConnected||!settings.block||channel()!==a.channel||
+          native!==mainVideo(mainPlayer())||muted.has(native)||native.closest('[data-fttv-covered]'))return;
+      const observed=native.volume;
+      const repair=!!(a.edited && a.audible && !native.muted && observed>0 &&
+        Math.abs(observed-old)<.001 && Math.abs(observed-desired)>.001);
+      if(repair){
+        native.volume=desired;
+      }
+    },130);
+  }
 
   function captureSound(native, activeChannel, breaking) {
+    if(breaking)restoreWatch=null;
     if (breakAudio && breakAudio.channel !== activeChannel) breakAudio = null;
     if (!native) {
       if (!breaking) breakAudio = null;
@@ -276,8 +407,9 @@
       // Bridge one playlist poll, never infer a preference from an old break.
       const recent = !viewerChanged && lastAudible && now - lastAudible.at < 2500 &&
         (native.muted || !native.volume);
+      const volume = recent ? lastAudible.volume : native.volume;
       breakAudio = {
-        channel:activeChannel, native, volume:recent ? lastAudible.volume : native.volume,
+        channel:activeChannel, native, volume, originalVolume:volume,
         audible:!!recent || muted.has(native) || !native.muted,
         playing:!!recent || !native.paused, locked:!!recent
       };
@@ -302,25 +434,37 @@
     path = location.pathname + location.search;
     const activeChannel = channel();
     if (activeChannel !== lastChannel) {
+      const retained=breakCounted && priorLabel?.isConnected&&priorLabel.closest(playerSelector)===mainPlayer()&&adVisible(mainPlayer());
       resetPlayback();
       lastChannel = activeChannel;
-      breakCounted = false;
+      breakCounted=!!retained;
       configure(activeChannel);
     }
     const eligible = settings.block && settings.vod;
     const primary = mainPlayer();
     const native = mainVideo(primary);
     const label = !!primary && adVisible(primary);
+    inspectLabel(primary,label,native);
+    priorLabel=labelWatch?.nodes[0]||null;
     if (!label && handoff) handoff.edge=null;
-    const primaryShown = label && !confirmedSwap(native,label);
+    const recovered=nativeConfirmed(primary,native,label);
+    const primaryShown=label&&!recovered&&!confirmedSwap(native,label);
+    if(recovered)maskReason='nativeConfirmed';
     if (!label) maskReason=status.state==='covered' ? 'covered' : '';
     const breaking = settings.block && (status.state === 'search' || status.state === 'covered' ||
       (settings.cover && primaryShown));
     captureSound(native, activeChannel, breaking);
-    if (!eligible || !native || preparation?.channel !== channel() || !['search','covered'].includes(status.state)) {
-      cancelPreparation();
+    if(preparation){
+      const retain=status.state==='swapped' &&
+        (preparation.reason==='transition' || preparation.reason==='startup'&&!handoff?.delivered&&status.input<=480);
+      if(!eligible)cancelPreparation();
+      else if(!native||preparation.channel!==activeChannel||preparation.native!==native)cancelPreparation();
+      else if(status.state==='covered' && preparation.ready!==false && Math.min(1080,status.height)!==Math.min(1080,preparation.height))
+        cancelPreparation();
+      else if(!retain&&!status.warmRecording&&!['search','covered'].includes(status.state))
+        cancelPreparation();
     }
-    if (!keepRecording(native, primary) || (recording?.host && !recording.host.isConnected)) {
+    if (!keepRecording(native, primary, label) || (recording?.host && !recording.host.isConnected)) {
       if (recording?.state === 'vod') nextLookup = 0;
       recording?.stop();
       recording = null;
@@ -329,18 +473,15 @@
       (Date.now() >= nextLookup || channel() !== lastLookupChannel);
     // Overlap lookup with slow direct probes. No recording segments are
     // downloaded unless the live replacement actually fails.
-    if (canStart && status.state === 'search' && status.height && !preparation && Date.now() >= nextPreparation) {
-      const pending = preparation = {channel:channel(), controller:new AbortController()};
-      pending.timer = setTimeout(() => {
-        nextPreparation = Date.now() + 15000;
-        pending.promise = recordings.resolve(pending.channel, status.height, pending.controller.signal)
-          .catch(() => null);
-      }, 700);
+    if(canStart && (status.state==='search'||status.warmRecording) && status.height && (!status.primeManifest || !document.hidden)){
+      if(status.anticipateHevc)prepareLookup(native,1080,'startup',500);
+      else prepareLookup(native,status.height,status.warmRecording?'hevc':'search',status.warmRecording?0:700,status.primeManifest);
     }
     if (canStart && status.state === 'covered' && (native.readyState || native.srcObject || native.currentSrc)) {
       const pending = preparation;
       preparation = null;
       clearTimeout(pending?.timer);
+      clearTimeout(pending?.expire);
       lastLookupChannel = channel();
       nextLookup = Date.now() + 15000;
       recording = new RecordingPlayer(primary, native, channel(), status.height, breakAudio, render, pending);
@@ -371,7 +512,7 @@
       const covered = primary.hasAttribute('data-fttv-covered');
       if (covered) breakStarted ??= performance.now();
       else breakStarted = null;
-      const preview = view.update(covered, previewHeights(), displayAdSelector, breakAudio, primaryPlaying);
+      const preview = view.update(covered, covered ? previewHeights() : undefined, displayAdSelector, breakAudio, primaryPlaying);
       if (preview) wanted.add(preview);
       if (covered) {
         view.resetFit();
@@ -392,11 +533,17 @@
     );
     if (settings.block && (isBreakBlocked || breaking || primaryShown)) episodeStart ??= performance.now();
     else episodeStart = null;
-    let action = '';
+    let action = '',correction='';
     if (isBreakBlocked) {
       if (!breakCounted) {
-        breakCounted = true;
-        action = status.state === 'swapped' && !primaryPlaying && !primaryShown ? 'swap' : 'mask';
+        breakCounted = true;breakKey=crypto.randomUUID();
+        countedAction=action=status.state==='swapped'&&!primaryPlaying&&!primaryShown?'swap':'mask';
+      }else if(countedAction==='swap' && (primaryPlaying||settings.cover&&(primaryShown||status.state==='covered'))){
+        countedAction=correction='mask';
+      }else if(countedAction==='mask' && status.state==='swapped' && handoff?.delivered &&
+          !primaryPlaying && !primaryShown && native && !native.paused && native.readyState>=3 &&
+          native.videoHeight===status.height && !primary?.hasAttribute('data-fttv-covered')){
+        countedAction=correction='swap';
       }
     } else if (!awaitingResume && !status.expired && !['search', 'swapped', 'covered'].includes(status.state)) {
       breakCounted = false;
@@ -421,10 +568,15 @@
         for (const item of media) countedAds.add(item);
       }
     }
-    if (action || displays) {
+    if (correction || action || displays) {
       try {
-        chrome.runtime.sendMessage({type:'intervention',action,displays}).catch(()=>{});
+        const message = correction ? {type:'reclassify',action:correction,episode:breakKey} :
+          {type:'intervention',action,displays,episode:action ? breakKey : undefined};
+        chrome.runtime.sendMessage(message).catch(()=>{});
       } catch { /* Unloaded extension. Continue protecting the page. */ }
+      if (correction && displays) {
+        try { chrome.runtime.sendMessage({type:'intervention',displays}).catch(()=>{}); } catch {}
+      }
     }
     if (breakAudio && native) {
       if (primary.hasAttribute('data-fttv-covered')) breakAudio.used = true;
@@ -432,8 +584,7 @@
         // Restore after recording, preview, still frame or direct backup.
         // IVS may have muted itself before we took ownership of the mute.
         muted.delete(native);
-        native.volume = breakAudio.volume;
-        native.muted = !breakAudio.audible;
+        restoreSound(native,breakAudio);
         breakAudio = null;
       } else if (!breaking && !recording && !breakAudio.used) breakAudio = null;
     }
@@ -471,15 +622,32 @@
     window.addEventListener(type, event => {
       if (!event.target.closest?.('[data-fttv-covered]')) return;
       if (recording?.host && event.composedPath().includes(recording.host)) return;
+      if(recording?.startButton && event.composedPath().includes(recording.startButton))return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (event.isTrusted && type === 'click' && event.target === view?.button) view.toggleSound();
+      if (event.isTrusted && type === 'click' && event.target === view?.button) {
+        view.toggleSound();
+      }
     }, {capture:true,passive:false});
   }
   document.addEventListener('seeking',event=>{
+    if(nativeGuard && !nativeGuard.released && event.target===nativeGuard.video)nativeGuard=null;
     if (handoff && event.target===handoff.video) { handoff.invalid=true; schedule(); }
   },true);
   window.addEventListener('fttv-status', ({ detail }) => {
+    if (detail?.state === 'prepareMidroll') {
+      if (!suspended && hydrated && settings.cover && !document.hidden && status.state === 'search' &&
+          detail.channel === channel() && primaryFeed?.id && detail.feed === primaryFeed.id &&
+          heightOf(detail.height) === status.input) {
+        prepareLookup(mainVideo(mainPlayer()),status.input,'midroll',0,true);
+      }
+      return;
+    }
+    if(!suspended&&hydrated&&detail?.state==='prepareCodec'&&detail.channel===channel()&&
+        primaryFeed?.id && detail.feed===primaryFeed.id && status.state==='swapped' && heightOf(detail.height)>=720){
+      prepareLookup(mainVideo(mainPlayer()),heightOf(detail.height),'transition',0,detail.primeManifest===true);
+      return;
+    }
     if (suspended || !hydrated || !detail || !['ready', 'live', 'search', 'swapped', 'covered'].includes(detail.state)) return;
     if (lastChannel !== channel()) render();
     if (!settings.block) return;
@@ -507,7 +675,13 @@
       }
     } else handoff=null;
     if (detail.state !== 'search') awaitingResume = false;
-    status = { state: detail.state, height: heightOf(detail.height), input:heightOf(detail.inputHeight) };
+    if(detail.state==='swapped' && preparation?.reason==='transition')cancelPreparation();
+    status = { state: detail.state,
+      proofId:detail.state==='live'&&Number.isSafeInteger(detail.proofId)?detail.proofId:0,
+      cleanPolls:detail.cleanPolls,cleanAdvances:detail.cleanAdvances,cleanResponses:detail.cleanResponses,
+      recentNative:detail.recentNative===true,sealed:detail.sealed===true,anticipateHevc:detail.state==='search' && detail.anticipateHevc===true && detail.height<=480,
+      primeManifest:detail.primeManifest===true&&detail.state==='live'&&detail.warmRecording===true,
+      warmRecording:['search','live'].includes(detail.state) && detail.warmRecording===true && detail.height===detail.inputHeight && heightOf(detail.height)>0, height: heightOf(detail.height), input:heightOf(detail.inputHeight) };
     clearTimeout(expiry);
     // Do not leave the screen covered if the worker stops without a final poll.
     if (status.state !== 'live') expiry = setTimeout(() => {
@@ -516,12 +690,12 @@
       status = { state: playing ? 'playing' : 'waiting', expired: true };
       render();
     }, 12000);
-    render();
+    render('worker_'+detail.state);
   });
 
   // The selected playlist and the video being presented can differ for
   // several seconds. Never expose the covered decoder as the visible one.
-  function presentation(player = mainPlayer()) {
+  function presentation(player = mainPlayer(), label = adVisibleIfPresent(player)) {
     const native = mainVideo(player);
     const covered = !!player?.hasAttribute('data-fttv-covered');
     const state = view?.mode || recording?.state || (covered ? 'covered' : status.state);
@@ -532,7 +706,7 @@
     const decoded = heightOf(video?.videoHeight);
     const mode = state==='preview' || state==='still' || state==='vod' ? state :
       covered ? 'masked' : state==='swapped' ? 'backup' :
-      state==='live' && !adVisibleIfPresent(player) ? 'native' : 'unknown';
+      state==='live' && (!label||nativeGuard?.released) ? 'native' : 'unknown';
     return {video,state,input,height,decoded,mode};
   }
 
@@ -542,6 +716,14 @@
 
   // Sample only on popup requests. A stale reading across a closed popup,
   // a replaced element or a hidden interval cannot establish a stall.
+  function liveTarget(video) {
+    const ranges=video.seekable;
+    if(!ranges.length||video.seeking||video.ended||video.error)return null;
+    const i=ranges.length-1,end=ranges.end(i),start=ranges.start(i),ahead=end-video.currentTime;
+    // Reject giant live MSE placeholders and implausible forward seeks.
+    if(!Number.isFinite(ahead)||ahead<=2||ahead>3600||end-start<1)return null;
+    return end-1;
+  }
   function playbackStatus() {
     const player = mainPlayer();
     const {video,...info} = presentation(player);
@@ -564,7 +746,7 @@
     if (visible && name && settings.block && info.mode==='native' && !offline() && !recording &&
         !video.error && !video.ended && !video.seeking && video.readyState>=2 && !video.hasAttribute('data-fttv-ad')) {
       if (video.paused) recovery = 'resume';
-      else if (stalled && video.seekable.length && video.seekable.end(video.seekable.length-1)>video.currentTime+2)
+      else if (stalled && liveTarget(video)!=null)
         recovery = 'live';
     }
     return {...info,media,recovery,channel:name,allowed:allowances.has(name),pausedHere,
@@ -656,8 +838,9 @@
   });
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (message === 'status') {
-      render();
-      reply(playbackStatus());
+      if(lastChannel!==channel()||path!==location.pathname+location.search)render();
+      const info=playbackStatus();
+      reply(info);
     } else if (message?.type==='pauseHere' && typeof message.value==='boolean') {
       pausedHere = message.value;
       apply();
@@ -671,8 +854,9 @@
       }
       const video = mainVideo(mainPlayer());
       if (info.recovery==='live') {
-        const ranges = video.seekable, i = ranges.length-1;
-        video.currentTime = Math.max(ranges.start(i),ranges.end(i)-1);
+        const target=video && liveTarget(video);
+        if(target==null){reply(false);return}
+        try {video.currentTime=target} catch {reply(false);return}
         reply(true);
       } else {
         // A manual request can be denied by autoplay policy. Do not change

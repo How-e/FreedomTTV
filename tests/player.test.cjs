@@ -763,3 +763,113 @@ test('monitor an active backup until an explicit midroll forces a new profile',a
   assert.equal(h.events.at(-1).source,'frontpage');
   assert.doesNotMatch(JSON.stringify(h.events),/secret|private|Amazon|https:/);
 });
+
+test('an incompatible HEVC transition cannot inherit the AVC sequence origin', async () => {
+  const high = media.replace('original','high');
+  const original = stream(media,1080)+'\n'+stream(high,1440,'hev1');
+  const h = await setup({original,variant:stream(backup,1080),alt:numbered(clean,12984,12984)});
+  assert.equal(await h.poll(),numbered(clean,12984,12984));
+  const request = h.calls.find(c=>c.url.startsWith('https://usher.') && c.init);
+  assert.equal(new URL(request.url).searchParams.get('supported_codecs'),'hev1,avc1');
+  const highPoll = async body=>{
+    h.set(body);
+    assert.equal(await (await h.worker.fetch(high)).text(),body);
+  };
+  await highPoll(ad.replace('#EXTM3U','#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0'));
+  assert(h.states.includes('prepareCodec'));
+  assert.equal(h.states.at(-1),'covered');
+  await highPoll(numbered(live,0,13018));
+  await highPoll(numbered(live,1,13019));
+  h.set(numbered(live,48,13020));
+  assert.equal(await h.poll(),numbered(live,13020,13020));
+});
+
+test('reject negative or backward mappings before announcing a swap and leave a resumed tail alone', async () => {
+  for (const [base, prior, alternate] of [[0,1829,1828],[101,301,300]]) {
+    const h = await setup({primary:numbered(live,base,prior),alt:numbered(clean,alternate,alternate)});
+    await h.poll();
+    const dirty = numbered(live.replace(',live',',Amazon|17'),base,prior);
+    h.set(dirty);
+    assert.equal(await h.poll(),dirty);
+    assert(!h.states.includes('swapped'));
+    const calls = h.calls.length;
+    for (let n=0;n<3;n++) {
+      h.advance(8000);
+      const mixed = dirty+'#EXT-X-CUE-OUT:20\n'+live.slice(live.indexOf('#EXTINF'))+
+        '#EXTINF:2,live\nhttps://video.hls.ttvnw.net/'+(n+23)+'.ts\n';
+      h.set(mixed);
+      assert.equal(await h.poll(),mixed);
+    }
+    assert.equal(h.states.at(-1),'live');
+    assert.equal(h.calls.length,calls+3);
+  }
+});
+
+test('prefetch delivery requires the same live segment, fresh response and active session', async () => {
+  const uri = 'https://video.hls.ttvnw.net/future.ts';
+  for (const scenario of ['valid','expired','aborted','other','reset']) {
+    let body = clean+'#EXT-X-TWITCH-PREFETCH:'+uri+'\n';
+    const h = await setup({alt:()=>body});
+    await h.poll();
+    const ctl = new AbortController();
+    await h.worker.fetch(uri,{signal:ctl.signal});
+    assert.equal(h.events.at(-1).delivered,false);
+    if (scenario==='expired') h.advance(12001);
+    if (scenario==='aborted') ctl.abort();
+    if (scenario==='reset') { h.set(live); await h.poll(); h.set(ad); }
+    body = clean+'#EXTINF:2,live\n'+(scenario==='other'?uri+'x':uri)+'\n';
+    await h.poll();
+    assert.equal(h.events.at(-1).delivered,scenario==='valid',scenario);
+  }
+});
+
+test('prepare a marked midroll only after independent ad rejections, then reduce late retries', async () => {
+  const warning = live.replace('#EXTINF','#EXT-X-DATERANGE:CLASS="twitch-stitched-ad",ID="MIDROLL"\n#EXTINF')+
+    live.slice(live.indexOf('#EXTINF')).replace('22.ts','23.ts');
+  const double = ad+ad.slice(ad.indexOf('#EXTINF')).replace('17.ts','18.ts');
+  for (const observe of [true,false]) {
+    const h = await setup({primary:warning,alt:double});
+    h.observe(observe);
+    const checks = ()=>h.calls.filter(c=>c.url===backup).length;
+    await h.poll();
+    assert.equal(checks(),6);
+    assert.equal(h.events.filter(e=>e.state==='prepareMidroll').length,1);
+    assert.equal(h.events.findLast(e=>e.state==='live').primeManifest,true);
+    h.set(double);
+    h.advance(6500); await h.poll(); assert.equal(checks(),8);
+    h.advance(21000); await h.poll(); assert.equal(checks(),9);
+    h.set(live); await h.poll();
+    h.set(ad); await h.poll(); assert.equal(checks(),15);
+    assert.equal(h.states.filter(s=>s==='prepareMidroll').length,1);
+  }
+  const good = await setup({primary:warning});
+  await good.poll();
+  assert(!good.states.includes('prepareMidroll'));
+  assert.equal(good.states.at(-1),'swapped');
+});
+
+test('clean return counts only distinct live paths with successful, uncancelled responses', async () => {
+  const uri = n=>'https://video.hls.ttvnw.net/chunk'+n+'.ts';
+  const windowAt = n=>numbered(live.split('#EXTINF')[0],n,n)+
+    [n,n+1,n+2].map(k=>'#EXTINF:2,live\n'+uri(k)+'\n').join('');
+  const h = await setup({alt:ad});
+  await h.poll();
+  for (let n=33;n<=37;n++) {
+    h.advance(4100);
+    h.set(windowAt(n));
+    await h.poll();
+    const last=h.events.at(-1);
+    assert.equal(last.cleanPolls,n-32);
+    assert.equal(last.cleanAdvances,n-33);
+    assert.equal(last.cleanResponses,Math.max(0,n-34));
+    const ctl = new AbortController();
+    await h.worker.fetch(uri(n+2),{signal:ctl.signal});
+    await h.worker.fetch(uri(n+2),{signal:ctl.signal});
+    if (n===33) ctl.abort();
+  }
+  const id=h.events.at(-1).proofId;
+  h.set(ad); await h.poll();
+  h.set(windowAt(38)); await h.poll();
+  assert.notEqual(h.events.at(-1).proofId,id);
+  assert.equal(h.events.at(-1).cleanResponses,0);
+});

@@ -57,14 +57,81 @@
     // Keep only paths in this worker. A successful playlist alone cannot
     // establish that the decoder has received any replacement media.
     const mediaPaths = new Map();
-    function track(stream, urls, clean) {
+    // For a recently restored primary only, require successful responses
+    // to distinct paths subsequently present in clean EXTINF windows.
+    const recoveryPaths=new Map();
+    function resetProof(stream){
+      const p=stream.proof;
+      if(!p)return;
+      for(const [path,entry] of p.paths)if(recoveryPaths.get(path)===entry)recoveryPaths.delete(path);
+      stream.proof=null;
+    }
+    function nativePoll(stream,variant,info,body){
+      if(!stream.observeReturn)return;
+      if(!info?.allLive||info.dirty||info.weak||info.segments.length<2){resetProof(stream);return}
+      if (stream.proof?.sealed) return;
+      const now=Date.now();
+      const seq=Number(body.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1]);
+      if(!Number.isSafeInteger(seq)){resetProof(stream);return}
+      let p=stream.proof;
+      if(p && (p.variant!==variant||seq<p.seq||now-p.at>10000)){resetProof(stream);p=null}
+      if(!p){
+        stream.proofId=(stream.proofId||0)+1;
+        p=stream.proof={id:stream.proofId,variant,paths:new Map(),polls:0,advances:0,verified:0};
+      }
+      const next=new Map();
+      function add(uri,full){
+        const url=new URL(uri,variant.url);
+        if(!trusted(url))return;
+        const path=key(url);
+        if(next.has(path))return;
+        const entry=p.paths.get(path)||{};
+        if(full && !entry.counted && entry.received && !entry.signal?.aborted && now-entry.received<12000){
+          entry.counted=true;entry.signal=null;p.verified++;p.last=now;
+        }
+        next.set(path,entry);
+        recoveryPaths.set(path,entry);
+        if(recoveryPaths.size>128)recoveryPaths.delete(recoveryPaths.keys().next().value);
+        return path;
+      }
+      try{
+        let last;
+        for(const seg of info.segments.slice(-5))last=add(seg.uri,true);
+        let n=0;
+        for(const m of body.matchAll(/^#EXT-X-TWITCH-PREFETCH:([^\r\n]+)/gm)){
+          if(++n>3)break;
+          add(m[1],false);
+        }
+        if(last && p.tail && p.tail!==last && seq>p.seq)p.advances++;
+        p.tail=last;
+      }catch{resetProof(stream);return}
+      for(const [path,e] of p.paths)if(!next.has(path)&&recoveryPaths.get(path)===e)recoveryPaths.delete(path);
+      p.paths=next;p.at=now;p.polls++;p.seq=seq;
+    }
+
+    // A hint is provisional until this exact session lists the same live path.
+    // Bound retention by the existing path cache, with no per-hint timers.
+    function track(stream, urls, clean, hint = false) {
       for (const url of urls) {
-        mediaPaths.set(key(url),{stream,clean,generation:stream.generation,session:stream.session});
-        if (mediaPaths.size>512) mediaPaths.delete(mediaPaths.keys().next().value);
+        const path = key(url), old = mediaPaths.get(path);
+        if (clean && old?.clean && old.session === stream.session && old.generation === stream.generation) {
+          if (!hint && old.hint) {
+            old.hint = false;
+            const age = Date.now() - old.received;
+            if (old.received != null && !old.signal?.aborted && age >= 0 && age <= 12000) stream.delivered = true;
+            old.signal = null;
+          }
+          continue;
+        }
+        mediaPaths.set(path,{stream,clean,hint,generation:stream.generation,session:stream.session});
+        if (mediaPaths.size > 512) mediaPaths.delete(mediaPaths.keys().next().value);
       }
     }
     function clearSearch(stream) {
       stream.generation++;
+      stream.refreshedCodec = stream.prepareMidroll = stream.midroll = false;
+      stream.rejectedProfiles = stream.lateTail = null;
+      stream.rejected = 0;
       stream.freshTails=stream.primaryTail=null;
       stream.round=0;
       stream.delivered = false;
@@ -75,6 +142,17 @@
       stream.retryAt = stream.next = 0;
     }
     bus.addEventListener('message', ({ data }) => {
+      if(typeof data?.releaseProof==='string'){
+        for(const {stream} of variants.values()){
+          const proof=stream.proof;
+          if(stream.feed===data.releaseProof && proof?.id===data.proofId){
+            resetProof(stream);
+            stream.proof={...proof,paths:new Map(),sealed:true};
+            break;
+          }
+        }
+        return;
+      }
       if (typeof data?.observe === 'boolean' && data.observe !== observing) {
         observing=data.observe;
         observation++;
@@ -92,8 +170,11 @@
       enabled = data.enabled;
       if (!enabled) {
         mediaPaths.clear();
+        recoveryPaths.clear();
         for (const {stream} of variants.values()) {
           clearSearch(stream);
+          resetProof(stream);
+          stream.observeReturn = false;
           stream.preferred = null;
           stream.incompatible = null;
           stream.state = '';
@@ -138,7 +219,7 @@
       // channel. Keep one ephemeral identity across this master's qualities.
       const choices = variantsOf(text, url);
       const previous = new Set(choices.map(v=>variants.get(key(v.url))?.stream).filter(s=>s?.channel===channel));
-      const stream = { channel, feed: crypto.randomUUID(), next: 0, retryAt: 0, active: false, state: '', generation: 0 };
+      const stream = { channel, hevc:choices.find(v=>['hvc1','hev1'].includes(v.codec))?.codec, feed: crypto.randomUUID(), next: 0, retryAt: 0, active: false, state: '', generation: 0 };
       // The same media paths cannot be routed to two masters. Keep the
       // predecessor ID for the page, without exposing a signed URI.
       if (previous.size === 1) {
@@ -146,11 +227,17 @@
         stream.replaces = old.feed;
         stream.preferred = old.preferred;
         stream.incompatible = old.incompatible;
-        stream.switched = old.switched;
-        stream.offset = old.offset;
+        stream.observeReturn = old.observeReturn && !old.proof?.sealed;
         clearSearch(old);
+        resetProof(old);
       }
       for (const variant of choices) {
+        // Only renew the timeline for the same rendition on the same path.
+        // A quality change may introduce a new numbering origin or container.
+        const prior = variants.get(key(variant.url));
+        if (stream.replaces && prior?.stream.feed === stream.replaces &&
+            prior.variant.codec === variant.codec && prior.variant.height === variant.height &&
+            prior.variant.fps === variant.fps) variant.timeline = prior.variant.timeline;
         variants.set(key(variant.url), { stream, variant });
         if (variants.size > 80) variants.delete(variants.keys().next().value);
       }
@@ -287,7 +374,7 @@
       return response.text();
     }
 
-    async function master(channel, [platform, playerType], signal, trace) {
+    async function master(channel, [platform, playerType], signal, trace, requested) {
       // Public web client identifier and the PlaybackAccessToken operation ID.
       // Only signed-out requests. Never collect headers from the page.
       const data = JSON.parse(await read(new URL('https://gql.twitch.tv/gql'), signal, trace, {
@@ -307,7 +394,7 @@
       const url = new URL('https://usher.ttvnw.net/api/v2/channel/hls/' + channel + '.m3u8');
       url.search = new URLSearchParams({
         allow_source: 'true', fast_bread: 'true', playlist_include_framerate: 'true',
-        player: 'twitchweb', supported_codecs: 'avc1', p: String(Math.floor(Math.random() * 1e7)),
+        player: 'twitchweb', supported_codecs: requested === 'avc1' ? 'avc1' : requested + ',avc1', p: String(Math.floor(Math.random() * 1e7)),
         sig: token.signature, token: token.value
       });
       const playlist = await read(url, signal, trace);
@@ -315,15 +402,23 @@
       return variantsOf(playlist, url);
     }
 
-    function announce({stream, variant}, state, source = '', height = 0) {
+    function announce({stream, variant}, state, source = '', height = 0, warmRecording=false) {
       const now = Date.now();
-      if (state === 'live' && stream.state === state && stream.inputHeight === variant.height &&
+      const proof=state==='live'?stream.proof:null;
+      const proofId=proof?.id||0;
+      if (state === 'live' && stream.announcedProof===proofId && stream.warmRecording===warmRecording && stream.state === state && stream.inputHeight === variant.height &&
           now - stream.lastAnnouncement < 4000) return;
+      stream.announcedProof=proofId;
       stream.lastAnnouncement = now;
+      stream.warmRecording=warmRecording;
       stream.inputHeight = variant.height;
       stream.state = state;
       bus.postMessage({ state, channel: stream.channel, feed: stream.feed, replaces:stream.replaces,
-        inputHeight: variant.height, source, height, delivered:state==='swapped' && !!stream.delivered });
+        inputHeight: variant.height, source, height, warmRecording,
+        primeManifest:state==='live'&&warmRecording,
+        ...(proof?{proofId,sealed:!!proof.sealed,cleanPolls:proof.polls,cleanAdvances:proof.advances,cleanResponses:proof.verified,
+          recentNative:!!proof.last&&now-proof.last<9000}:{}),
+        anticipateHevc:state==='search' && !!height && height<=480 && !!stream.hevc && variant.codec==='avc1', delivered:state==='swapped' && !!stream.delivered });
     }
 
     function compatible(choices, variant) {
@@ -332,19 +427,31 @@
         .sort((a, b) => score(a) - score(b))[0];
     }
 
-    // The same live segment can be numbered 5625 on the embed feed but 18
-    // after a preroll on the page feed. IVS stops fetching if the window
-    // suddenly goes backwards. Keep the numbering of the first live feed.
-    function align(stream, body, swapping) {
+    // Keep a numbering origin per native rendition. Only both sequence tags
+    // establish an offset. Never apply an AVC offset to a new HEVC decoder.
+    function align(timeline, body, size, swapping = false) {
       const media = Number(body.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)\s*$/m)?.[1]);
       const live = Number(body.match(/^#EXT-X-TWITCH-LIVE-SEQUENCE:(\d+)\s*$/m)?.[1]);
       if (!Number.isSafeInteger(media) || !Number.isSafeInteger(live) ||
-          /^#EXT-X-(?:KEY|SKIP):/m.test(body)) return body;
-      if (swapping) stream.switched = true;
-      if (!stream.switched || stream.offset == null) stream.offset = media - live;
-      const mapped = live + stream.offset;
-      if (!Number.isSafeInteger(mapped) || mapped === media || mapped < 0) return body;
-      return body.replace(/^#EXT-X-MEDIA-SEQUENCE:\d+/m, '#EXT-X-MEDIA-SEQUENCE:' + mapped);
+          /^#EXT-X-(?:KEY|SKIP):/m.test(body)) {
+        // A native response without a reference must pass through untouched.
+        // An alternate cannot safely replace an established numbered feed.
+        if (swapping && timeline.offset != null) return null;
+        return body;
+      }
+      const offset = (swapping || timeline.switched) && timeline.offset != null ?
+        timeline.offset : media - live;
+      const first = live + offset, end = first + size;
+      if (first < 0 || !Number.isSafeInteger(first) || !Number.isSafeInteger(end) ||
+          first < timeline.first || (swapping && end < timeline.end)) {
+        return swapping ? null : body;
+      }
+      if (swapping) timeline.switched = true;
+      timeline.offset = offset;
+      timeline.first = first;
+      timeline.end = end;
+      if (first === media) return body;
+      return body.replace(/^#EXT-X-MEDIA-SEQUENCE:\d+/m, '#EXT-X-MEDIA-SEQUENCE:' + first);
     }
 
     async function cleanMedia(backup, variant, stream, signal, trace) {
@@ -382,8 +489,20 @@
       if (result.dirty && !deferred) trace.outcome='adEvidence';
       else if (result.weak) trace.outcome='weak';
       else if (!result.allLive) trace.outcome='unclassified';
-      else if (stream.mapped != null && stream.mapped !== result.mapped) trace.outcome='container';
-      if (trace.outcome) return;
+      else if (variant.timeline?.mapped != null && variant.timeline.mapped !== result.mapped) trace.outcome='container';
+      if (trace.outcome) {
+        // Count only independent fresh responses with explicit, multiple ads.
+        if (trace.outcome === 'adEvidence' && !trace.cached && result.marked && trace.ads >= 2 && !signal.aborted) {
+          stream.rejected = (stream.rejected || 0) + 1;
+          const profiles = stream.rejectedProfiles ??= new Set();
+          profiles.add(backup.source);
+          if (stream.midroll && !stream.prepareMidroll && profiles.size >= 3 && stream.state === 'search') {
+            stream.prepareMidroll = true;
+            bus.postMessage({state:'prepareMidroll',channel:stream.channel,feed:stream.feed,height:variant.height});
+          }
+        }
+        return;
+      }
       body = cleanHints(body, result);
       if (/^#EXT-X-(?:KEY|SKIP|PART|PRELOAD-HINT|RENDITION-REPORT|SESSION-KEY):/m.test(body) ||
           /^#(?!EXT-X-MAP:).*?\bURI=/m.test(body)) { trace.outcome='unsupported'; return; }
@@ -396,17 +515,20 @@
       const text = body.replace(/^(#EXT-X-TWITCH-PREFETCH:)?([^#\s][^\r\n]*)/gm,
         (_, tag, uri) => (tag || '') + absolute(uri))
         .replace(/^(#EXT-X-MAP:.*?\bURI=")([^"]+)"/gm, (_, prefix, uri) => prefix + absolute(uri) + '"');
-      return { text, height: choice.height, source: backup.source,
+      return { text, size:result.segments.length, height: choice.height, source: backup.source, choice,
+        hints:Array.from(text.matchAll(/^#EXT-X-TWITCH-PREFETCH:([^\r\n]+)/gm),m=>new URL(m[1])),
         urls:result.segments.map(s=>new URL(s.uri,choice.url)) };
     }
 
-    async function attempt(stream, variant, candidate, cached, signal, timeout) {
+    async function attempt(stream, variant, candidate, cached, signal, timeout, race) {
+      const requested=cached?.requested || (['hev1','hvc1'].includes(variant.codec)?variant.codec:stream.hevc||'avc1');
       const method=cached ? 'active' : 'fresh';
       const controller=new AbortController();
       const started=Date.now(), id=++attemptId, session=observation;
       const trace={id,sessionId:cached?.id ?? id,ageMs:cached ? started-cached.created : 0,
         round:stream.round || 0,method,source:candidate[1],cached:!!cached,input:variant.height,
         stage:cached ? 'media' : 'grant',timeout};
+      if (race) race.trace = trace;
       report(stream,{...trace,outcome:'started'});
       const abort=()=>controller.abort();
       signal.addEventListener('abort',abort,{once:true});
@@ -414,7 +536,7 @@
       try {
         if (Date.now()<limitedUntil) { trace.outcome='limited'; return; }
         const backup=cached || {candidate,source:candidate[1],id,created:started,
-          choices:await master(stream.channel,candidate,controller.signal,trace)};
+          requested,choices:await master(stream.channel,candidate,controller.signal,trace,requested)};
         if (controller.signal.aborted) return;
         const result=await cleanMedia(backup,variant,stream,controller.signal,trace);
         if (controller.signal.aborted) return;
@@ -444,7 +566,15 @@
         const running = new Set();
         let finished = false, started = 0, slots = 1, best, grace;
         const cancel = () => finish();
-        const expand = setTimeout(() => { slots = 2; pump(); }, 400);
+        let first;
+        const openSecond=()=>{slots=2;pump()};
+        let expand=setTimeout(()=>{
+          // Only give extra time to a proven, progressing preferred profile.
+          if(!finished && running.size===1 && started===1 && first?.preferred &&
+              ['master','media','validation'].includes(first.trace?.stage) && deadline-Date.now()>900){
+            expand=setTimeout(openSecond,75);
+          }else openSecond();
+        },400);
         function finish(winner) {
           if (finished) return;
           finished = true;
@@ -458,13 +588,15 @@
           const controller = new AbortController();
           running.add(controller);
           try {
-            const probeResult=await attempt(stream,variant,candidate,null,controller.signal,1600);
+            const race = {preferred:candidate===favorite};
+            first??=race;
+            const probeResult=await attempt(stream,variant,candidate,null,controller.signal,1600,race);
             if (finished || controller.signal.aborted) return;
             if (Date.now()<limitedUntil) { finish(best); return; }
             if (!probeResult) return;
             const {backup,result}=probeResult, {choices}=backup;
-            // Every profile requests AVC. Once the server confirms AVC-only
-            // output, stop repeating that negotiation for HEVC on this master.
+            // Even when HEVC is requested the server can offer only AVC.
+            // Keep the existing cooldown and avoid a burst of incompatible probes.
             if (!finished && !controller.signal.aborted && !result &&
                 ['hvc1','hev1'].includes(variant.codec) && choices.length &&
                 choices.every(v=>v.codec==='avc1')) {
@@ -506,6 +638,17 @@
         const hit=await attempt(stream,variant,cached.candidate,cached,signal,1100);
         if (signal.aborted) return;
         if (hit?.result) return hit.result;
+        // Reuse one remaining search slot for a new capability request only when
+        // the cached master was acquired without the current HEVC family.
+        if(!cachedOnly && !stream.refreshedCodec && ['hvc1','hev1'].includes(variant.codec) &&
+           cached.requested!==variant.codec && !cached.choices.some(v=>v.codec===variant.codec) &&
+           (cached.candidate===stream.preferred || cached.candidate===favorite)){
+          stream.refreshedCodec=true;
+          const index=stream.next%stream.order.length;
+          stream.order=stream.order.slice();
+          const other=stream.order.indexOf(cached.candidate);
+          if(other>=0)[stream.order[index],stream.order[other]]=[stream.order[other],stream.order[index]];
+        }
         stream.preferred = stream.backup = null;
         stream.delivered=false;
         stream.retryAt=0;
@@ -514,16 +657,23 @@
       if (Date.now()<limitedUntil) return skipped(stream,'limited',limitedUntil);
       if (Date.now()<stream.retryAt) return skipped(stream,'cooldown',stream.retryAt);
       if (signal.aborted) return;
-      // Rotate pairs after the initial pass. Polls drive retries, so a
+      // Rotate profiles after the initial pass. Polls drive retries, so a
       // closed player never generates background traffic.
       const remaining = candidates.length - stream.next;
       if (remaining<=0) stream.round++;
       stream.retryAt = Date.now()+3000;
-      const winner = await search(stream, variant, signal, remaining > 0 ? remaining : 2, deadline);
+      // After a full rotation and an early retry returned stitched ads, probe
+      // one rotating profile per retry instead of two. Keep the early budget.
+      const reduced = remaining <= 0 && stream.rejected >= candidates.length + 2 &&
+        stream.rejectedProfiles?.size === candidates.length;
+      const budget = remaining > 0 ? remaining : reduced ? 1 : 2;
+      const winner = await search(stream, variant, signal, budget, deadline);
       if (signal.aborted || !enabled || !stream.active) return;
       if (winner) {
         stream.session=null;
-        stream.delivered=false;
+        stream.delivered = stream.prepareMidroll = false;
+        stream.rejected = 0;
+        stream.rejectedProfiles = null;
         stream.backup = winner.backup;
         stream.preferred = winner.result.height === variant.height ? winner.backup.candidate : null;
         // A working session may turn dirty on the very next poll. Spend
@@ -533,7 +683,7 @@
       }
       if (stream.next >= candidates.length) {
         // Give a transient failure one early retry. During a long break
-        // fall back to the original 20-second interval between pairs.
+        // wait 20 seconds between subsequent attempts.
         stream.retryAt=Date.now()+(stream.round===0 ? 6000 : 20000);
       }
       skipped(stream,'exhausted',Math.max(stream.retryAt,limitedUntil));
@@ -574,6 +724,10 @@
 
     async function processMedia(entry, text, info, requestSignal) {
       const { stream, variant } = entry;
+      if(!info && stream.proof){
+        resetProof(stream);
+        if(enabled&&stream.state==='live')announce(entry,'live');
+      }
       if (!info || requestSignal?.aborted) {
         if (enabled) skipped(stream,info ? 'aborted' : 'invalidPrimary');
         return;
@@ -581,23 +735,45 @@
       // Once a replacement establishes a numbering offset, IVS must see that
       // timeline even on a failed backup, a mixed tail or a mid-break disable.
       // Without both sequence tags align() leaves the playlist untouched.
-      if (!enabled) return align(stream, text, false);
+      // An ad can use a different container. Only a clean native window
+      // establishes the expected format for this rendition.
+      const timeline = variant.timeline ??= {};
+      if (!info.dirty) timeline.mapped = info.mapped;
+      const native = () => align(timeline, cleanHints(text,info), info.segments.length);
+      if (!enabled) return align(timeline,text,info.segments.length);
+      if(info.dirty){stream.observeReturn=true;resetProof(stream)}
+      else if(stream.observeReturn)nativePoll(stream,variant,info,text);
       // A speculative ad URI over clean media can be removed without
       // disturbing playback. Keep an established replacement until the
       // whole window clears, but never start a search for old media.
+      // Keep an already resumed native tail. A trailing marker can keep
+      // historical=false while the last labelled segment ages out.
+      if(!stream.backup && stream.active && info.tailLive && !info.adHint && !info.historical){
+        const lastAd=info.segments.findLast(s=>s.ad);
+        if(lastAd){
+          const tail=info.segments.at(-1).uri, prior=stream.lateTail;
+          const advancing=prior?.ad===lastAd.uri && prior.variant===variant && (prior.advancing||prior.tail!==tail);
+          stream.lateTail={ad:lastAd.uri,tail,variant,advancing};
+          if(advancing||stream.state==='covered'||stream.state==='live'){
+            announce(entry,'live','',variant.height);
+            return native();
+          }
+        }
+      }else stream.lateTail=null;
       if (info.historical && !stream.backup) {
         if (stream.active) clearSearch(stream);
         announce(entry, 'live');
-        return align(stream, cleanHints(text, info), false);
+        return native();
       }
       if (!info.dirty || (info.allLive && info.adHint && !info.marked)) {
-        stream.mapped = info.mapped;
         if (stream.active) clearSearch(stream);
         announce(entry, 'live');
-        return align(stream, cleanHints(text, info), false);
+        return native();
       }
       if (!stream.active) {
         stream.active = true;
+        stream.midroll = info.marked && info.allLive && !info.adHint &&
+          /^#EXT-X-(?:DATERANGE|CUE-OUT):.*\bMID[-_ ]?ROLL\b/im.test(text);
         stream.freshTails=new Map();
         stream.round=0;
         // Retain only the profile name across breaks in this master.
@@ -606,7 +782,11 @@
         stream.order = stream.preferred ?
           [stream.preferred, ...candidates.filter(c => c !== stream.preferred)] : candidates;
         // Permit a speculative recording lookup only for an actual ad edge.
-        announce(entry, 'search', '', info.tailLive ? 0 : variant.height);
+        announce(entry, 'search', '', info.tailLive ? 0 : variant.height,!info.tailLive && ['hev1','hvc1'].includes(variant.codec));
+      }else if(!info.tailLive && !info.historical && stream.state==='swapped' && stream.backup &&
+          ['hev1','hvc1'].includes(variant.codec) && !compatible(stream.backup.choices,variant)){
+        // Prepare the recording playlist without starting a second decoder.
+        bus.postMessage({state:'prepareCodec',primeManifest:true,channel:stream.channel,feed:stream.feed,height:variant.height});
       }
       const controller = new AbortController();
       if (observing) {
@@ -622,16 +802,26 @@
         if (incompatible) skipped(stream,'codecCooldown',stream.incompatible.until);
         const replacement = !incompatible && await replacementFor(stream, variant, controller.signal, info.historical);
         if (!enabled || !stream.active || generation !== stream.generation || requestSignal?.aborted) return;
-        if (replacement) {
-          stream.session ||= {};
-          track(stream,replacement.urls,true);
-          if (stream.state!=='swapped' || stream.chosenId!==replacement.sessionId) {
-            stream.chosenId=replacement.sessionId;
-            report(stream,{outcome:'selected',sessionId:replacement.sessionId,method:replacement.method,
-              source:replacement.source,height:replacement.height,round:stream.round});
+        if(replacement){
+          const aligned = align(timeline, replacement.text, replacement.size, true);
+          if(aligned==null){
+            stream.backup=null;
+            stream.retryAt=Date.now()+6000;
+          }else{
+            if(!stream.session || stream.session.choice!==replacement.choice || stream.session.id!==replacement.sessionId){
+              stream.session={choice:replacement.choice,id:replacement.sessionId};
+              stream.delivered=false;
+            }
+            track(stream,replacement.urls,true);
+            track(stream,replacement.hints,true,true);
+            if (stream.state!=='swapped' || stream.chosenId!==replacement.sessionId) {
+              stream.chosenId=replacement.sessionId;
+              report(stream,{outcome:'selected',sessionId:replacement.sessionId,method:replacement.method,
+                source:replacement.source,height:replacement.height,round:stream.round});
+            }
+            announce(entry, 'swapped', replacement.source, replacement.height);
+            return aligned;
           }
-          announce(entry, 'swapped', replacement.source, replacement.height);
-          return align(stream, replacement.text, true);
         }
       } catch { skipped(stream,'internal'); }
       finally {
@@ -642,8 +832,10 @@
         stream.delivered=false;
         stream.session=null;
         track(stream,info.segments.filter(s=>s.ad).map(s=>new URL(s.uri,variant.url)),false);
-        announce(entry, info.tailLive ? 'live' : 'covered', '', variant.height);
-        return align(stream, cleanHints(text, info), false);
+        announce(entry, info.tailLive ? 'live' : 'covered', '', variant.height,
+          !!(info.tailLive && info.marked && !info.historical &&
+             (stream.prepareMidroll || (stream.incompatible?.codec===variant.codec && Date.now()<stream.incompatible.until))));
+        return native();
       }
     }
 
@@ -659,33 +851,48 @@
           }
         } catch { /* Never change the player's request on a measurement error. */ }
       }
-      let segment;
-      if (mediaPaths.size) {
-        try { segment=mediaPaths.get(key(new URL(input instanceof Request ? input.url : input,self.location.href))); }
-        catch { /* pass through */ }
+      let segment, nativeEntry;
+      if (enabled && (mediaPaths.size || recoveryPaths.size)) {
+        try {
+          const path = key(measured || new URL(input instanceof Request ? input.url : input,self.location.href));
+          segment = mediaPaths.get(path);
+          if (!segment || segment.generation !== segment.stream.generation) nativeEntry = recoveryPaths.get(path);
+        } catch { /* pass through */ }
       }
       let response;
       try { response=await original(input,init); }
       catch (error) {
-        if (segment?.clean && segment.session && segment.stream.session===segment.session) {
+        if (segment?.hint) {
+          segment.received = segment.signal = null;
+        } else if (segment?.clean && segment.session && segment.stream.session===segment.session) {
           segment.stream.delivered=false;
           if (observing && epoch===observation) report(segment.stream,{outcome:'segmentError'});
         }
         throw error;
       }
+      const requestSignal = init?.signal || input?.signal;
+      if (nativeEntry && !nativeEntry.counted && response.ok && response.status !== 204 && !requestSignal?.aborted) {
+        nativeEntry.received = Date.now();
+        nativeEntry.signal = requestSignal;
+      }
       if (segment && enabled && segment.generation===segment.stream.generation) {
         const {stream,clean}=segment;
         if (clean && stream.session && stream.session===segment.session && stream.state==='swapped') {
-          stream.delivered=response.ok && response.status!==204;
-          if (response.status===429) rateLimit(response);
-          if (epoch===observation) report(stream,{outcome:'segment',http:response.status,
-            sessionId:stream.backup?.id,source:stream.backup?.source,waitMs:Math.max(0,limitedUntil-Date.now())});
-          // A playable playlist can still point to forbidden or expired media.
-          if ([401,403,404,410,429].includes(response.status)) {
-            stream.session=stream.backup=stream.preferred=null;
+          const received = response.ok && response.status !== 204 && !requestSignal?.aborted;
+          if (response.status === 429) rateLimit(response);
+          if (segment.hint) {
+            segment.received = received ? Date.now() : null;
+            segment.signal = received ? requestSignal : null;
+          } else {
+            stream.delivered = received;
+            if (epoch===observation) report(stream,{outcome:'segment',http:response.status,
+              sessionId:stream.backup?.id,source:stream.backup?.source,waitMs:Math.max(0,limitedUntil-Date.now())});
+            if ([401,403,404,410,429].includes(response.status)) {
+              stream.session=stream.backup=stream.preferred=null;
+            }
           }
         }
-        if (!clean) stream.delivered=false;
+        if (!clean && segment.session===stream.session) stream.delivered=false;
       }
       if (!response.ok) {
         if (observing) {
@@ -708,7 +915,7 @@
           return response;
         }
         const entry = variants.get(key(url));
-        if (!entry || (!enabled && !entry.stream.switched)) return response;
+        if (!entry || (!enabled && !entry.variant.timeline?.switched)) return response;
         const body = await response.clone().text();
         const info = inspect(body);
         if (observing && info) {
@@ -749,6 +956,10 @@
     if (typeof event.detail !== 'string' || event.detail.length>32) return;
     favorite=event.detail;
     bus.postMessage({favorite});
+  });
+  window.addEventListener('fttv-release-proof',({detail})=>{
+    if(typeof detail?.feed==='string' && detail.feed.length<=64 && Number.isSafeInteger(detail.proofId))
+      bus.postMessage({releaseProof:detail.feed,proofId:detail.proofId});
   });
   window.addEventListener('fttv-enable', event => {
     enabled = event.detail === true;
