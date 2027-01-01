@@ -473,7 +473,11 @@ test('a swap becoming covered changes the category once across a retained route'
     emit('covered');
     history.pushState(null,'','/another');
   });
-  await popup.waitForFunction(async()=>(await chrome.storage.local.get('masks')).masks===1);
+  // The popup updates after storage commits. Poll its rendered count with
+  // a synchronous predicate so a pending Promise cannot satisfy the wait.
+  const waitForMasks=n=>popup.waitForFunction(expected=>
+    document.querySelector('#breakdown .masks b').textContent===String(expected),n,{polling:50});
+  await waitForMasks(1);
   await page.evaluate(()=>document.querySelector('[data-a-target="video-ad-label"]').remove());
   await page.waitForSelector('[data-fttv-covered]',{state:'detached'});
   await page.evaluate(()=>{
@@ -482,7 +486,7 @@ test('a swap becoming covered changes the category once across a retained route'
     label.textContent='New ad';
     document.querySelector('.video-player').append(label);
   });
-  await popup.waitForFunction(async()=>(await chrome.storage.local.get('masks')).masks>=2);
+  await waitForMasks(2);
   const counts=await popup.evaluate(()=>chrome.storage.local.get(['adsBlocked','swaps','masks']));
   assert.deepEqual(counts,{adsBlocked:2,masks:2,swaps:0});
 });
