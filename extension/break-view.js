@@ -285,7 +285,7 @@ class BreakView {
   candidate(heights, adSelector, recording) {
     this.previewReason='noCandidate';
     if (!recording && !heights.size) { this.previewReason='noCleanFeed'; return; }
-    const box = this.player.getBoundingClientRect();
+    let box;
     let best = 0, chosen;
     const consider = (video, rank) => {
       // A tied match is ambiguous. Never clone audio from an arbitrary
@@ -310,6 +310,7 @@ class BreakView {
       }
       const covered = v.closest('[data-fttv-covered]');
       if (covered && covered !== this.player) continue;
+      box ??= this.player.getBoundingClientRect();
       const rect = v.getBoundingClientRect();
       if (rect.width < 80 || rect.height < 45 || rect.width > Math.min(520,box.width*0.65) ||
           rect.height > box.height*0.65 || rect.bottom < 0 || rect.top > box.top + box.height*0.45) {
@@ -338,8 +339,16 @@ class BreakView {
     if (!covered || recording) {
       this.previewReason='';
       this.previewLoss=undefined;
+      this.heldPreview=undefined;
     } else if (this.preview && source!==this.preview) {
       const prior=this.preview;
+      // Reuse the last painted frame for a short source pause or seek.
+      // Detach live audio immediately and never copy an unverified frame.
+      if (!source && this.mode === 'preview' && prior.isConnected && !prior.error &&
+          !prior.ended && !prior.mediaKeys && heights.has(prior.videoHeight) &&
+          ['paused','seeking','buffering'].includes(this.previewReason)) {
+        this.heldPreview = {video:prior,canvas:this.shadow.firstChild,until:this.lastFrame+3500};
+      }
       this.previewLoss={reason:!prior.isConnected ? 'removed' : source ? 'replaced' : this.previewReason,
         height:prior.videoHeight,ready:prior.readyState,paused:prior.paused,error:prior.error?.code||0,
         frameAgeMs:this.lastFrame ? Math.round(performance.now()-this.lastFrame) : null};
@@ -350,11 +359,15 @@ class BreakView {
       this.preview?.cancelVideoFrameCallback(this.callback);
       this.preview = video;
       this.lastFrame = 0;
+      this.hiddenProgress = this.hiddenTime = 0;
       if (video) {
         const canvas = document.createElement('canvas');
         const paint = () => {
           if (video !== this.preview) return;
-          if (video.isConnected && !video.paused && this.draw(video, canvas)) {
+          if (!document.hidden && video.isConnected && !video.paused && !video.seeking && !video.mediaKeys &&
+              this.draw(video, canvas)) {
+            this.heldPreview = undefined;
+            this.hiddenProgress = this.hiddenTime = 0;
             this.lastFrame = performance.now();
             this.show(canvas, 'preview');
           }
@@ -363,14 +376,27 @@ class BreakView {
         this.callback = video.requestVideoFrameCallback(paint);
       }
     }
+    // Hidden tabs can stop frame callbacks. Keep an already verified
+    // preview audible only while the same selected video's clock advances.
+    // Never extend the age of the last painted frame or start a new capture.
+    if (video && this.mode === 'preview' && document.hidden) {
+      const time = video.currentTime;
+      if (time > this.hiddenTime) this.hiddenProgress = performance.now();
+      this.hiddenTime = time;
+    }
     if (!covered || recording) {
       this.soundOverride = undefined;
       this.host.remove();
       this.show(null, '');
       if (source) this.hidePreview(source);
-    } else if (!this.lastFrame || performance.now() - this.lastFrame > 2000) {
+    } else if (!this.lastFrame || performance.now() - Math.max(this.lastFrame, this.hiddenProgress) > 2000) {
       if (video) this.previewReason=this.lastFrame ? 'stalled' : 'awaitingFrame';
-      this.show(this.still, this.still ? 'still' : '');
+      const held = this.heldPreview;
+      if (held && (performance.now() >= held.until || !held.video.isConnected || held.video.error ||
+          held.video.ended || held.video.mediaKeys || !heights.has(held.video.videoHeight) ||
+          (video && video !== held.video) || this.previewReason === 'ambiguous')) this.heldPreview = undefined;
+      const frame = this.heldPreview?.canvas || this.still;
+      this.show(frame, frame ? 'still' : '');
     } else {
       this.syncSound();
       this.fitChat();

@@ -146,10 +146,36 @@ const recordings = (() => {
     return {...select(await request(url, signal),height), start};
   }
 
-  function loaderFor(info, stop) {
+  // Only prime the playlist text. The first loader consumes it once and
+  // validates it against the current clock, just like a normal response.
+  function prime(info, signal) {
+    if (signal.aborted || info.preload) return;
+    const promise = request(info.url.href,signal,undefined,false,false)
+      .then(text=>({text}),error=>({error}));
+    info.preload = {started:performance.now(),promise};
+  }
+
+  async function firstText(info, signal) {
+    const early = info.preload;
+    if (!early) return request(info.url.href,signal);
+    delete info.preload;
+    const {text,error} = await early.promise;
+    signal.throwIfAborted();
+    if (error) {
+      if (!(error instanceof TypeError || error.transient)) throw error;
+      // Charge a transient failure against the regular one-retry budget.
+      await new Promise(done=>setTimeout(done,350));
+      signal.throwIfAborted();
+      return request(info.url.href,signal,undefined,false,false);
+    }
+    if (performance.now()-early.started > 3000) return request(info.url.href,signal);
+    return text;
+  }
+
+  function loaderFor(info, stop, readBuffer=()=>null) {
     const {url, start} = info;
     const dir = new URL('.', url);
-    let lastCount = 0, advanced = 0;
+    let lastCount = 0, advanced = 0, rescued = -1;
     return class extends Hls.DefaultConfig.loader {
       abort() {
         if (this.stats) this.stats.aborted = true;
@@ -175,14 +201,28 @@ const recordings = (() => {
         stats.loading.start = performance.now();
         const get = async () => {
           if (context.url === url.href && context.responseType !== 'arraybuffer') {
-            let next = windowOf(await request(url.href,ctl.signal),start,Date.now());
+            let next = windowOf(await firstText(info,ctl.signal),start,Date.now());
             if (!lastCount) info.refreshIn = next.refreshIn;
             // A CDN can still serve the previous batch at the expected
             // boundary. Retry briefly before HLS backs off by half a segment.
+            // A single older CDN response gets the same bounded recheck.
+            // A second rollback still fails before reaching the decoder.
             if (next.count <= lastCount && Date.now() - advanced < 30000) {
               await new Promise(done => setTimeout(done, 650));
               if (ctl.signal.aborted) return;
               next = windowOf(await request(url.href,ctl.signal),start,Date.now());
+              // One last check for a late publication when normal HLS
+              // backoff could outlast the playable buffer.
+              const ahead = readBuffer();
+              if (next.count === lastCount && rescued !== lastCount && ahead != null &&
+                  ahead < Math.min(6.5,next.refreshIn + 0.5) && Date.now()-advanced < 28000) {
+                rescued = lastCount;
+                await new Promise(done=>setTimeout(done,Math.max(350,Math.min(1100,ahead*320))));
+                if (ctl.signal.aborted) return;
+                if (readBuffer() != null) {
+                  next = windowOf(await request(url.href,ctl.signal,undefined,false,false),start,Date.now());
+                }
+              }
             }
             requireValid(next.count >= lastCount);
             if (next.count > lastCount) advanced = Date.now();
@@ -206,5 +246,5 @@ const recordings = (() => {
       }
     };
   }
-  return {resolve, loaderFor, identify, select, windowOf};
+  return {resolve, prime, loaderFor, identify, select, windowOf};
 })();

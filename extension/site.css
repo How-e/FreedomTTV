@@ -126,3 +126,21 @@ video[data-fttv-ad],
 :is([data-fttv-sidebar], [data-fttv-chat]) .persistent-player > .tw-aspect {
   max-height: inherit !important;
 }
+
+.fttv-start-recording { display: none !important; }
+[data-fttv-covered] > .fttv-start-recording {
+  display: block !important;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2147483647;
+  background: #65f0cb;
+  color: #101116;
+  border: 0;
+  border-radius: 6px;
+  padding: 10px 16px;
+  font: 600 14px system-ui;
+  cursor: pointer;
+  pointer-events: auto;
+}

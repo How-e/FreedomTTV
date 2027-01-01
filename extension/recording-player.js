@@ -46,7 +46,12 @@ class RecordingPlayer {
     this.player.append(host);
 
     const hls = this.hls = new Hls({
-      loader:recordings.loaderFor(info, () => this.fail()), enableWorker:false,
+      loader:recordings.loaderFor(info, () => this.fail(),()=>{
+        if(signal.aborted||this.state!=='vod'||video.paused||video.seeking||document.hidden)return null;
+        const b=video.buffered,t=video.currentTime;
+        for(let i=0;i<b.length;i++)if(b.start(i)<=t&&b.end(i)>=t)return b.end(i)-t;
+        return 0;
+      }), enableWorker:false,
       lowLatencyMode:false, liveSyncDuration:12, liveMaxLatencyDuration:26,
       maxBufferLength:22, backBufferLength:5, debug:false
     });
@@ -57,11 +62,44 @@ class RecordingPlayer {
       if (details && info.refreshIn) details.requestScheduled = performance.now() + info.refreshIn * 1000;
     });
     hls.on(Hls.Events.ERROR, (_, error) => { if (error.fatal) this.fail(); });
-    const play = () => {
-      if ((startedPlaying || !this.native.paused) && !this.userPaused) video.play().catch(() => {
-        if (!signal.aborted && !this.userPaused) this.fail();
-      });
+    let busy=false,waiting=false,retried=false,manual=false;
+    const valid=()=>!signal.aborted&&this.state==='loading'&&!this.userPaused&&
+      this.native.isConnected&&host.isConnected&&this.player.contains(this.native);
+    const play=(mode='auto')=>{
+      if(!valid()||busy||this.startButton||waiting||
+          mode==='auto'&&!startedPlaying&&this.native.paused)return;
+      const hidden=document.hidden;
+      busy=true;
+      video.play().catch(error=>{
+        if(!valid())return;
+        const reason = error?.name;
+        if(!retried&&!manual&&(hidden||document.hidden)&&['AbortError','NotAllowedError'].includes(reason)){
+          waiting=true;
+          // Keep the same, muted decoder under the original startup timeout.
+          return;
+        }
+        if(reason!=='NotAllowedError'||manual||!this.player.hasAttribute('data-fttv-covered'))return this.fail();
+        const button=this.startButton=document.createElement('button');
+        button.type='button';
+        button.textContent='Start recording';
+        button.title='Play the delayed stream during this ad break';
+        button.className = 'fttv-start-recording';
+        button.addEventListener('click',event=>{
+          event.preventDefault();event.stopPropagation();
+          if(!event.isTrusted||document.hidden||!valid()||manual||busy||!this.player.hasAttribute('data-fttv-covered'))return;
+          manual=true;
+          button.remove();this.startButton=null;
+          play('manual');
+        },{signal});
+        this.player.append(button);
+      }).finally(()=>{busy=false;if(waiting&&!document.hidden)resume()});
     };
+    function resume(){
+      if(!waiting||busy||document.hidden||!valid())return;
+      waiting=false;retried=true;
+      play('visible');
+    }
+    document.addEventListener('visibilitychange',resume,{signal});
     // During a backup outage IVS pauses the hidden native video itself.
     // The visible recording owns its own play state until a verified handoff.
     video.addEventListener('pause', () => {
@@ -83,9 +121,12 @@ class RecordingPlayer {
     }, {signal});
     video.addEventListener('error', () => this.fail(), {signal});
     video.addEventListener('ended', () => this.fail(), {signal});
-    let frames;
-    const watchdog = () => {
-      frames = video.getVideoPlaybackQuality().totalVideoFrames;
+    // One foreground progress check per second is sufficient for a
+    // 12-second stall deadline. Avoid reading the frame counter twice.
+    let frames, checked;
+    const watchdog = (now=performance.now(), count=video.getVideoPlaybackQuality().totalVideoFrames) => {
+      frames = count;
+      checked = now;
       clearTimeout(this.deadline);
       if (!document.hidden) this.deadline = setTimeout(() => this.fail(), 12000);
     };
@@ -94,6 +135,8 @@ class RecordingPlayer {
       if (this.state === 'vod' && !video.paused) watchdog();
     }, {signal});
     video.addEventListener('playing', () => {
+      waiting=false;
+      this.startButton?.remove();this.startButton=null;
       this.userPaused = false;
       clearTimeout(this.deadline);
       this.state = 'vod';
@@ -106,11 +149,14 @@ class RecordingPlayer {
       watchdog();
     }, {signal});
     video.addEventListener('timeupdate', () => {
-      if (!video.paused && this.state === 'vod' && video.getVideoPlaybackQuality().totalVideoFrames > frames) {
-        watchdog();
-      }
+      if (document.hidden || video.paused || this.state !== 'vod') return;
+      const now = performance.now();
+      if (now - checked < 1000) return;
+      checked = now;
+      const count = video.getVideoPlaybackQuality().totalVideoFrames;
+      if (count > frames) watchdog(now,count);
     }, {signal});
-    hls.on(Hls.Events.MANIFEST_PARSED, play);
+    hls.on(Hls.Events.MANIFEST_PARSED, ()=>play());
     hls.attachMedia(video);
     hls.loadSource(info.url.href);
   }
@@ -123,6 +169,8 @@ class RecordingPlayer {
   }
 
   stop() {
+    if(this.controller.signal.aborted)return;
+    this.startButton?.remove();this.startButton=null;
     this.controller.abort();
     clearTimeout(this.deadline);
     this.video?.pause();
@@ -167,7 +215,10 @@ function recordingControls(owner, root, sync) {
     parent.append(node);
     return node;
   }
-  add(root,'span','tag','Delayed recording');
+  const tag=add(root,'span','tag','Delayed recording');
+  const quality=()=>{tag.textContent='Delayed recording'+(video.videoHeight?' · '+video.videoHeight+'p':'')};
+  video.addEventListener('resize',quality,{signal});
+  quality();
   const bar = add(root,'div','bar');
   const svg = 'http://www.w3.org/2000/svg';
   function button(action) {
@@ -224,6 +275,7 @@ function recordingControls(owner, root, sync) {
   volume.setAttribute('aria-label','Volume');
   volume.max = 100;
   function setVolume(level) {
+    owner.audio.edited=true;
     owner.audio.locked = true;
     owner.audio.volume = owner.native.volume = level;
     owner.audible = level > 0;

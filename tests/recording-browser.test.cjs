@@ -502,3 +502,111 @@ test('recording respects silent starts, recording-only mute and slider choices a
     assert.deepEqual(errors,[]);
   } finally {await context.close();}
 });
+
+async function startNative(page) {
+  await page.evaluate(async()=>{
+    const v=document.querySelector('video'), canvas=document.createElement('canvas');
+    const g=canvas.getContext('2d');
+    setInterval(()=>g.fillRect(0,0,1,1),100);
+    v.srcObject=canvas.captureStream(10);
+    await v.play();
+    window.emit=(state,extra={})=>dispatchEvent(new CustomEvent('fttv-status',{
+      detail:{channel:'example',feed:'fixture',inputHeight:1080,height:1080,state,...extra}}));
+  });
+}
+
+test('corroborated midroll primes playlist text only and uses it once under cover',async t=>{
+  const ctx=await launch();
+  t.after(()=>ctx.close());
+  const f=await recordingFixture(ctx);
+  const {page,popup,errors,opened}=f;
+  await startNative(page);
+  let fragments=0;
+  page.on('request',r=>{if(r.url().endsWith('.mp4')) fragments++});
+  const primed=page.waitForResponse(r=>r.url().endsWith('/index-dvr.m3u8'));
+  await page.evaluate(()=>{
+    emit('search',{height:0});
+    emit('prepareMidroll');
+    emit('prepareMidroll');
+    emit('live',{warmRecording:true,primeManifest:true});
+  });
+  await primed;
+  assert.equal(fragments,0);
+  assert.equal(await page.locator('.fttv-recording').count(),0);
+  await page.evaluate(()=>emit('covered'));
+  await page.waitForSelector('.fttv-recording[data-playing]');
+  assert.equal(f.mediaRequests,1);
+  assert.deepEqual(opened,['metadata','grant']);
+  assert.ok(fragments>0);
+  await popup.waitForFunction(()=>document.getElementById('decoded').textContent==='90p');
+  assert.deepEqual(await popup.locator('#quality b').allTextContents(),['90p','90p','1080p']);
+  assert.match(await page.locator('.fttv-recording .tag').innerText(),/90p/);
+  assert.deepEqual(errors,[]);
+});
+
+test('a clean replacement cancels midroll preparation without starting a recording',async t=>{
+  const ctx=await launch();
+  t.after(()=>ctx.close());
+  const {page,errors,opened}=await recordingFixture(ctx);
+  await startNative(page);
+  const manifest=page.waitForRequest(r=>r.url().endsWith('/index-dvr.m3u8'));
+  const requests=[];
+  page.on('request',r=>{if(r.url().endsWith('.mp4'))requests.push(r.url())});
+  await page.evaluate(()=>{
+    emit('search',{height:0});
+    emit('prepareMidroll',{feed:'other'});
+    emit('prepareMidroll');
+  });
+  await manifest;
+  await page.evaluate(()=>emit('swapped',{source:'embed',delivered:true}));
+  await page.waitForTimeout(250);
+  assert.equal(await page.locator('.fttv-recording,[data-fttv-covered]').count(),0);
+  assert.deepEqual(requests,[]);
+  assert.deepEqual(opened,['metadata','grant']);
+  assert.deepEqual(errors,[]);
+});
+
+test('a hidden startup interruption retries once and autoplay denial requires a trusted click',async t=>{
+  const ctx=await launch();
+  t.after(()=>ctx.close());
+  const {page,errors,opened}=await recordingFixture(ctx);
+  await startNative(page);
+  const runtime=await ctx.newCDPSession(page);
+  let contextId;
+  runtime.on('Runtime.executionContextCreated',({context})=>{
+    if(context.origin.startsWith('chrome-extension:'))contextId=context.id;
+  });
+  await runtime.send('Runtime.enable');
+  assert.ok(contextId);
+  const evaluate=async expression=>{
+    const {result,exceptionDetails}=await runtime.send('Runtime.evaluate',{contextId,expression});
+    assert.equal(exceptionDetails,undefined);
+    return result.value;
+  };
+  await evaluate(`
+    globalThis.isHidden=true;
+    globalThis.attempts=0;
+    Object.defineProperty(document,'hidden',{get:()=>isHidden});
+    const play=HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play=function(){
+      if(this.getRootNode().host?.classList.contains('fttv-recording') && ++attempts<=2)
+        return Promise.reject(new DOMException('',attempts===1?'AbortError':'NotAllowedError'));
+      return play.call(this);
+    };
+  `);
+  await page.evaluate(()=>emit('covered'));
+  await page.waitForSelector('.fttv-recording video',{state:'attached'});
+  for(let i=0;i<40&&!await evaluate('attempts');i++)await page.waitForTimeout(50);
+  assert.equal(await evaluate('attempts'),1);
+  await evaluate("isHidden=false;document.dispatchEvent(new Event('visibilitychange'));document.dispatchEvent(new Event('visibilitychange'))");
+  const button=page.getByRole('button',{name:'Start recording',exact:true});
+  await button.waitFor();
+  await button.evaluate(el=>el.click());
+  assert.equal(await evaluate('attempts'),2);
+  await button.click();
+  await page.waitForSelector('.fttv-recording[data-playing]');
+  assert.equal(await button.count(),0);
+  assert.equal(await evaluate('attempts'),3);
+  assert.deepEqual(opened,['metadata','grant']);
+  assert.deepEqual(errors,[]);
+});

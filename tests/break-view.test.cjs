@@ -299,6 +299,9 @@ test('1440p midroll and parallel 360p preview with VOD off, including the late s
     await page.evaluate(()=>{side.pause();});
     await picture('still');
     assert.equal((await send('test-save')).finalVideo.previewLoss.reason,'paused');
+    // The most recent verified preview replaces the older pre-break still briefly.
+    assert.deepEqual(await pixel(page),[0,1,1]);
+    await page.waitForTimeout(4100);
     assert.deepEqual(await pixel(page),[0,0,1]);
     assert.deepEqual(await pixel(page,1100,150),[0,1,1]);
     assert.equal((await page.locator('#chat').boundingBox()).y,240);
@@ -370,5 +373,43 @@ test('1440p midroll and parallel 360p preview with VOD off, including the late s
     await page.evaluate(()=>history.pushState({},'', '/different'));
     await page.waitForSelector('[data-fttv-fit]',{state:'detached'});
     assert.equal((await send('status')).state,'waiting');
+  } finally { await ctx.close(); }
+});
+
+test('a verified preview keeps audio without hidden paints and releases it on loss of evidence', async () => {
+  const ctx=await launch();
+  try {
+    const page=await ctx.newPage();
+    page.setDefaultTimeout(5000);
+    await page.setContent('<style>body{margin:0;display:flex}video{width:160px;height:90px}</style>'+
+      '<div id="player" style="width:800px;height:450px"></div>'+
+      '<aside class="right-column"><video muted id="side"></video></aside>');
+    await page.addScriptTag({path:path.join(process.env.FTTV_TEST_DIR||'extension','break-view.js')});
+    const media=Buffer.concat(['init-0',0,1].map(n=>fs.readFileSync('tests/fixtures/'+n+'.mp4')));
+    await page.evaluate(async bytes=>{
+      const mse=new MediaSource();
+      side.src=URL.createObjectURL(mse);
+      await new Promise(r=>mse.addEventListener('sourceopen',r,{once:true}));
+      const buffer=mse.addSourceBuffer('video/mp4; codecs="avc1.64000a, mp4a.40.2"');
+      buffer.appendBuffer(Uint8Array.from(atob(bytes),c=>c.charCodeAt(0)));
+      await side.play();
+      window.view=new BreakView(player,{volume:0.35,paused:false});
+      window.tick=(clean=true)=>view.update(true,new Set(clean?[side.videoHeight]:[]),
+        '.ad',{volume:0.35,playing:true,audible:true});
+      tick();
+    },media.toString('base64'));
+    await page.waitForFunction(()=>view.sound==='playing' && view.audio.currentTime>0);
+    const result=await page.evaluate(async()=>{
+      const audio=view.audio, start=audio.currentTime, paint=view.lastFrame;
+      Object.defineProperty(document,'hidden',{get:()=>true});
+      for(let i=0;i<5;i++){
+        await new Promise(resolve=>setTimeout(resolve,500));
+        tick();
+      }
+      const checks=[view.sound,view.audio===audio,audio.currentTime>start,view.lastFrame===paint];
+      tick(false);
+      return [...checks,view.sound,audio.srcObject===null];
+    });
+    assert.deepEqual(result,['playing',true,true,true,'unavailable',true]);
   } finally { await ctx.close(); }
 });
