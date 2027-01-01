@@ -1,15 +1,56 @@
 name: Label pull requests
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
-permissions:
-  contents: read
-  pull-requests: write
+  workflow_run:
+    workflows: ["Test and package"]
+    types: [requested]
+permissions: {}
 jobs:
   label:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/check.yml' &&
+      github.event.workflow_run.head_repository.id != null
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      # Read the base branch rules. Never check out or execute pull request code here.
+      # This job runs on the default branch. Never check out PR code or load
+      # artifacts or caches from the triggering run.
+      - name: Find open pull requests at the triggering revision
+        id: target
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, subprocess
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              run = json.load(event)["workflow_run"]
+          # The run's pull_requests list can be empty, especially for forks.
+          # Pass branch names as data, never as shell commands or expressions.
+          source = run["head_repository"]
+          head = source["owner"]["login"] + ":" + run["head_branch"]
+          pages = json.loads(subprocess.check_output([
+              "gh", "api", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/pulls",
+              "--method", "GET", "--paginate", "--slurp",
+              "-f", "state=open", "-f", "head=" + head, "-F", "per_page=100",
+          ]))
+          numbers = []
+          for page in pages:
+              for pr in page:
+                  ref = pr["head"]
+                  if (ref["repo"] and ref["repo"]["id"] == source["id"]
+                          and ref["ref"] == run["head_branch"] and ref["sha"] == run["head_sha"]):
+                      numbers.append(int(pr["number"]))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("numbers<<END", *numbers, "END", sep="\n", file=output)
+
+      # With no checkout, labeler reads .github/labeler.yml at the trusted
+      # default-branch commit. Only GitHub-supplied PR numbers cross steps.
       - uses: actions/labeler@b8dd2d9be0f68b860e7dae5dae7d772984eacd6d # v6
+        if: steps.target.outputs.numbers != ''
         with:
+          pr-number: ${{ steps.target.outputs.numbers }}
           sync-labels: true
