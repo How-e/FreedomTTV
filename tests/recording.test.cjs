@@ -222,3 +222,18 @@ test('an early playlist denial is not retried and primed media is validated',asy
     assert.equal(requests,1);
   }
 });
+
+test('one stale CDN rollback gets a recheck without passing older media to HLS',async()=>{
+  const current=body.replace('TOTAL-SECS:60','TOTAL-SECS:66')+'#EXTINF:6,\n10.ts\n';
+  const latest=current.replace('TOTAL-SECS:66','TOTAL-SECS:72')+'#EXTINF:6,\n11.ts\n';
+  for (const retry of [latest,body]) {
+    const windows=[current,body,retry];
+    const h=harness(async()=>new Response(windows.shift()));
+    assert.match(await h.read(),/MEDIA-SEQUENCE:5/);
+    h.advance(6000);
+    const result=await h.read();
+    if (retry===latest) assert.match(result,/MEDIA-SEQUENCE:6/);
+    else assert.equal(result,'stopped');
+    assert.equal(windows.length,0);
+  }
+});

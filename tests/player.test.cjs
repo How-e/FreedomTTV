@@ -873,3 +873,48 @@ test('clean return counts only distinct live paths with successful, uncancelled 
   assert.notEqual(h.events.at(-1).proofId,id);
   assert.equal(h.events.at(-1).cleanResponses,0);
 });
+
+test('a delayed native poll preserves the active offset without lowering the backup floor', async () => {
+  let alt = numbered(clean,5624,5624);
+  const h = await setup({alt:()=>alt});
+  assert.equal(await h.poll(),alt);
+  for (const n of [5625,5624]) {
+    h.set(numbered(live,n-5607,n));
+    assert.equal(await h.poll(),numbered(live,n,n));
+  }
+  alt = numbered(clean,5624,5624);
+  const dirty = live.replace(',live',',Amazon|17');
+  h.set(numbered(dirty,19,5626));
+  assert.equal(await h.poll(),numbered(dirty,5626,5626));
+  assert.equal(h.states.at(-1),'covered');
+});
+
+test('a resumed native tail cancels a pending retry before it can switch the player', async () => {
+  let release, started, retry = false, signal;
+  const gate = new Promise(resolve=>{release=resolve});
+  const ready = new Promise(resolve=>{started=resolve});
+  const h = await setup({alt:async s=>{
+    if (!retry) return ad;
+    signal=s;
+    started();
+    await gate;
+    return clean;
+  }});
+  await h.poll();
+  assert.equal(h.states.at(-1),'covered');
+  retry=true;
+  h.advance(7000);
+  const older = h.poll();
+  await ready;
+  const tail = live.slice(live.indexOf('#EXTINF'));
+  const resumed = ad+'#EXT-X-CUE-OUT:20\n'+tail+tail.replace('22.ts','23.ts');
+  h.set(resumed);
+  try {
+    assert.equal(await h.poll(),resumed);
+    assert.equal(h.states.at(-1),'live');
+  } finally { release(); }
+  assert.equal(await older,ad);
+  assert.equal(signal.aborted,true);
+  assert.equal(h.states.at(-1),'live');
+  assert.ok(!h.states.includes('swapped'));
+});

@@ -205,7 +205,9 @@ const recordings = (() => {
             if (!lastCount) info.refreshIn = next.refreshIn;
             // A CDN can still serve the previous batch at the expected
             // boundary. Retry briefly before HLS backs off by half a segment.
-            if (next.count === lastCount && Date.now() - advanced < 30000) {
+            // A single older CDN response gets the same bounded recheck.
+            // A second rollback still fails before reaching the decoder.
+            if (next.count <= lastCount && Date.now() - advanced < 30000) {
               await new Promise(done => setTimeout(done, 650));
               if (ctl.signal.aborted) return;
               next = windowOf(await request(url.href,ctl.signal),start,Date.now());

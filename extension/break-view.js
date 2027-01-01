@@ -359,6 +359,7 @@ class BreakView {
       this.preview?.cancelVideoFrameCallback(this.callback);
       this.preview = video;
       this.lastFrame = 0;
+      this.hiddenProgress = this.hiddenTime = 0;
       if (video) {
         const canvas = document.createElement('canvas');
         const paint = () => {
@@ -366,6 +367,7 @@ class BreakView {
           if (!document.hidden && video.isConnected && !video.paused && !video.seeking && !video.mediaKeys &&
               this.draw(video, canvas)) {
             this.heldPreview = undefined;
+            this.hiddenProgress = this.hiddenTime = 0;
             this.lastFrame = performance.now();
             this.show(canvas, 'preview');
           }
@@ -374,12 +376,20 @@ class BreakView {
         this.callback = video.requestVideoFrameCallback(paint);
       }
     }
+    // Hidden tabs can stop frame callbacks. Keep an already verified
+    // preview audible only while the same selected video's clock advances.
+    // Never extend the age of the last painted frame or start a new capture.
+    if (video && this.mode === 'preview' && document.hidden) {
+      const time = video.currentTime;
+      if (time > this.hiddenTime) this.hiddenProgress = performance.now();
+      this.hiddenTime = time;
+    }
     if (!covered || recording) {
       this.soundOverride = undefined;
       this.host.remove();
       this.show(null, '');
       if (source) this.hidePreview(source);
-    } else if (!this.lastFrame || performance.now() - this.lastFrame > 2000) {
+    } else if (!this.lastFrame || performance.now() - Math.max(this.lastFrame, this.hiddenProgress) > 2000) {
       if (video) this.previewReason=this.lastFrame ? 'stalled' : 'awaitingFrame';
       const held = this.heldPreview;
       if (held && (performance.now() >= held.until || !held.video.isConnected || held.video.error ||

@@ -443,13 +443,17 @@
         timeline.offset : media - live;
       const first = live + offset, end = first + size;
       if (first < 0 || !Number.isSafeInteger(first) || !Number.isSafeInteger(end) ||
-          first < timeline.first || (swapping && end < timeline.end)) {
+          (swapping && (first < timeline.first || end < timeline.end))) {
         return swapping ? null : body;
       }
       if (swapping) timeline.switched = true;
-      timeline.offset = offset;
-      timeline.first = first;
-      timeline.end = end;
+      // A delayed native poll still needs the established offset, but
+      // must not lower the sequence used to validate the next backup.
+      if (timeline.first == null || first >= timeline.first) {
+        timeline.offset = offset;
+        timeline.first = first;
+        timeline.end = end;
+      }
       if (first === media) return body;
       return body.replace(/^#EXT-X-MEDIA-SEQUENCE:\d+/m, '#EXT-X-MEDIA-SEQUENCE:' + first);
     }
@@ -755,6 +759,13 @@
           const advancing=prior?.ad===lastAd.uri && prior.variant===variant && (prior.advancing||prior.tail!==tail);
           stream.lateTail={ad:lastAd.uri,tail,variant,advancing};
           if(advancing||stream.state==='covered'||stream.state==='live'){
+            // Invalidate a slower concurrent search without reopening the
+            // retry budget while the same trailing marker is still present.
+            if (stream.pending) {
+              stream.generation++;
+              stream.pending.controller.abort();
+              stream.pending = null;
+            }
             announce(entry,'live','',variant.height);
             return native();
           }
